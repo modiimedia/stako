@@ -1,0 +1,18 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/stako-manifest",
+    "crates/stako-state",
+    "crates/stako-supervisor",
+    "crates/stako-cli",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/modiimedia/stako"
+
+[workspace.dependencies]
+clap = { version = "4.6", features = ["derive"] }
