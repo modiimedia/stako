@@ -61,7 +61,8 @@ pub(crate) fn parse(text: &str) -> Result<Vec<Segment>, String> {
             literal.push_str("{{");
             rest = after;
         } else if let Some(after) = rest.strip_prefix("{{") {
-            let Some(end) = after.find("}}") else {
+            let end = after.find("}}").filter(|end| !after[..*end].contains("{{"));
+            let Some(end) = end else {
                 return Err(
                     "`{{` is never closed: close it with `}}`, or write `\\{{` for a literal `{{`"
                         .to_owned(),

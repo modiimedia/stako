@@ -71,7 +71,7 @@ impl Manifest {
     }
 
     pub fn profile_names(&self) -> impl Iterator<Item = &str> {
-        self.spec.profiles.keys().map(String::as_str)
+        self.spec.profiles().keys().map(String::as_str)
     }
 
     pub fn uses_compose(&self) -> bool {
@@ -100,15 +100,16 @@ impl Manifest {
     ) -> Result<BTreeSet<String>, UnknownProfile> {
         let roots: Vec<String> = match profile {
             None => return Ok(self.spec.services.keys().cloned().collect()),
-            Some(name) => self
-                .spec
-                .profiles
-                .get(name)
-                .cloned()
-                .ok_or_else(|| UnknownProfile {
-                    name: name.to_owned(),
-                    known: self.spec.profiles.keys().cloned().collect(),
-                })?,
+            Some(name) => {
+                self.spec
+                    .profiles()
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| UnknownProfile {
+                        name: name.to_owned(),
+                        known: self.spec.profiles().keys().cloned().collect(),
+                    })?
+            }
         };
         let mut selected = BTreeSet::new();
         let mut pending = roots;
@@ -148,7 +149,11 @@ impl Manifest {
             .collect()
     }
 
-    pub fn resolve(&self, facts: &StackFacts) -> Result<ResolvedStack, ResolveError> {
-        resolve::resolve(&self.spec, facts)
+    pub fn resolve(
+        &self,
+        facts: &StackFacts,
+        selected: &BTreeSet<String>,
+    ) -> Result<ResolvedStack, ResolveError> {
+        resolve::resolve(&self.spec, facts, selected)
     }
 }

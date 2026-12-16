@@ -1,24 +1,24 @@
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use arri::Arri;
 
 use crate::load::relative_to;
 use crate::spec::{
-    Condition, ExpectSpec, HealthSpec, HttpSpec, Kind, ManifestSpec, Restart, ServiceSpec, Signal,
-    StringOrList, TcpSpec,
+    AfterSpec, Condition, ExpectSpec, HealthSpec, HttpRequestSpec, HttpSpec, Kind, ManifestSpec,
+    Restart, ServiceSpec, Signal, StringOrList, TcpSpec,
 };
 use crate::template::{self, Reference, Segment, Subject};
-use crate::validate::{after_targets, declared_ports};
+use crate::validate::declared_ports;
 
 pub(crate) const DEFAULT_COMPOSE_COMMAND: [&str; 2] = ["docker", "compose"];
 pub(crate) const DEFAULT_HEALTH_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) const DEFAULT_HEALTH_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Platform {
     Macos,
     Linux,
@@ -34,7 +34,7 @@ impl Platform {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PortKey {
     pub service: String,
     pub name: String,
@@ -49,7 +49,7 @@ impl PortKey {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortRequest {
     pub service: String,
     pub name: String,
@@ -73,107 +73,167 @@ pub struct StackFacts {
     pub artifacts: BTreeMap<String, PathBuf>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A stack with every template resolved: what the supervisor runs and the CLI prints.
+#[derive(Debug, Clone, PartialEq, Eq, Arri)]
 pub struct ResolvedStack {
+    /// The services the stack starts, by name.
     pub services: BTreeMap<String, ResolvedService>,
+    /// The environment for `stako exec`, `stako run` and `stako env`: the top-level `env` plus the built-in variables.
     pub client_env: BTreeMap<String, String>,
+    /// The stack's Compose project, if the manifest uses Compose.
     pub compose: Option<ResolvedCompose>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The stack's Compose project.
+#[derive(Debug, Clone, PartialEq, Eq, Arri)]
 pub struct ResolvedCompose {
+    /// The project name, `stako-<stack id>`.
     pub project: String,
-    pub files: Vec<PathBuf>,
+    /// Absolute paths of the Compose files.
+    pub files: Vec<String>,
+    /// The Compose command as an argument vector, such as `["docker", "compose"]`.
     pub command: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One service, ready to run.
+#[derive(Debug, Clone, PartialEq, Eq, Arri)]
 pub struct ResolvedService {
+    /// `service` or `task`.
     pub kind: Kind,
+    /// How to run it.
     pub driver: Driver,
+    /// The full environment: top-level `env`, the service's `env`, its platform block's `env`, then the built-in variables.
     pub env: BTreeMap<String, String>,
+    /// The service's resolved `url`, if it has one.
     pub url: Option<String>,
+    /// Port name → port number.
     pub ports: BTreeMap<String, u16>,
+    /// How to tell it is ready.
     pub health: Option<Health>,
+    /// Service name → what must be true of it before this service starts.
     pub after: BTreeMap<String, Condition>,
+    /// When to restart it after it exits.
     pub restart: Restart,
+    /// How to stop it.
     pub stop: Stop,
-    pub artifact: Option<PathBuf>,
+    /// The pinned artifact's path, if the service has one.
+    pub artifact: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
+/// How a service runs.
+#[derive(Debug, Clone, PartialEq, Eq, Arri)]
+#[arri(tag_key = "type", rename_all = "lowercase")]
 pub enum Driver {
-    Run { argv: Vec<String>, cwd: PathBuf },
-    Compose { service: String },
+    /// A host process.
+    Run {
+        /// The argument vector.
+        argv: Vec<String>,
+        /// The absolute working directory.
+        cwd: String,
+    },
+    /// A service from the Compose file.
+    Compose {
+        /// The Compose service's name.
+        service: String,
+    },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A health check with its timing.
+#[derive(Debug, Clone, PartialEq, Eq, Arri)]
 pub struct Health {
+    /// What to check.
     pub check: Check,
-    #[serde(rename = "interval_ms", with = "millis")]
-    pub interval: Duration,
-    #[serde(rename = "timeout_ms", with = "millis")]
-    pub timeout: Duration,
+    /// Milliseconds between attempts.
+    pub interval_ms: u32,
+    /// Milliseconds before the service is marked failed.
+    pub timeout_ms: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
+impl Health {
+    pub fn interval(&self) -> Duration {
+        Duration::from_millis(self.interval_ms.into())
+    }
+
+    pub fn timeout(&self) -> Duration {
+        Duration::from_millis(self.timeout_ms.into())
+    }
+}
+
+/// One kind of health check.
+#[derive(Debug, Clone, PartialEq, Eq, Arri)]
+#[arri(tag_key = "type", rename_all = "lowercase")]
 pub enum Check {
+    /// An HTTP request that must get an expected status.
     Http {
+        /// The absolute URL.
         url: String,
+        /// The HTTP method.
         method: String,
+        /// Request headers.
         headers: BTreeMap<String, String>,
+        /// The request body, if any.
         body: Option<String>,
+        /// Which statuses count as healthy.
         expect: Expect,
     },
+    /// A TCP connection to `127.0.0.1:<port>`.
     Tcp {
+        /// The port to connect to.
         port: u16,
     },
+    /// A command that must exit with status 0, run with the service's environment.
     Cmd {
+        /// The argument vector.
         argv: Vec<String>,
-        cwd: PathBuf,
+        /// The absolute working directory: the manifest's directory.
+        cwd: String,
     },
+    /// A line of the service's output that must match a regular expression.
     Log {
+        /// The regular expression.
         pattern: String,
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// Which HTTP statuses count as healthy.
+#[derive(Debug, Clone, PartialEq, Eq, Arri)]
+#[arri(tag_key = "type", rename_all = "snake_case")]
 pub enum Expect {
+    /// Any 2xx status.
     AnySuccess,
-    Statuses(Vec<u16>),
+    /// Only the listed statuses.
+    Statuses {
+        /// The statuses.
+        statuses: Vec<u16>,
+    },
 }
 
 impl Expect {
     pub fn accepts(&self, status: u16) -> bool {
         match self {
             Expect::AnySuccess => (200..300).contains(&status),
-            Expect::Statuses(statuses) => statuses.contains(&status),
+            Expect::Statuses { statuses } => statuses.contains(&status),
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// How to stop a service.
+#[derive(Debug, Clone, PartialEq, Eq, Arri)]
 pub struct Stop {
+    /// The signal sent first.
     pub signal: Signal,
-    #[serde(rename = "timeout_ms", with = "millis")]
-    pub timeout: Duration,
+    /// Milliseconds to wait before `SIGKILL`.
+    pub timeout_ms: u32,
 }
 
-mod millis {
-    use std::time::Duration;
-
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(duration: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_u64(u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+impl Stop {
+    pub fn timeout(&self) -> Duration {
+        Duration::from_millis(self.timeout_ms.into())
     }
+}
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
-        u64::deserialize(deserializer).map(Duration::from_millis)
-    }
+fn millis(duration: Duration) -> u32 {
+    u32::try_from(duration.as_millis()).unwrap_or(u32::MAX)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -184,6 +244,8 @@ pub enum ResolveError {
         "service `{0}` uses `{{{{ self.artifact }}}}`, but no pinned artifact was given for it"
     )]
     MissingArtifact(String),
+    #[error("there is no service `{0}` to start")]
+    UnknownService(String),
     #[error(
         "service `{service}`: the `tcp` health check resolved to `{value}`, which is not a port"
     )]
@@ -195,16 +257,25 @@ pub enum ResolveError {
 pub(crate) fn resolve(
     spec: &ManifestSpec,
     facts: &StackFacts,
+    selected: &BTreeSet<String>,
 ) -> Result<ResolvedStack, ResolveError> {
-    let resolver = Resolver { spec, facts };
+    if let Some(unknown) = selected
+        .iter()
+        .find(|name| !spec.services.contains_key(*name))
+    {
+        return Err(ResolveError::UnknownService(unknown.clone()));
+    }
+    let resolver = Resolver {
+        spec,
+        facts,
+        env: RefCell::default(),
+        urls: RefCell::default(),
+    };
     let compose = spec.compose.as_ref().map(|compose| ResolvedCompose {
         project: format!("stako-{}", facts.id),
         files: match &compose.file {
-            StringOrList::String(file) => vec![relative_to(&facts.manifest_dir, file)],
-            StringOrList::List(files) => files
-                .iter()
-                .map(|file| relative_to(&facts.manifest_dir, file))
-                .collect(),
+            StringOrList::String(file) => vec![resolver.path(file)],
+            StringOrList::List(files) => files.iter().map(|file| resolver.path(file)).collect(),
         },
         command: match &compose.command {
             None => DEFAULT_COMPOSE_COMMAND
@@ -216,13 +287,22 @@ pub(crate) fn resolve(
     });
 
     let mut shared_env = BTreeMap::new();
-    for (name, value) in &spec.env {
-        shared_env.insert(name.clone(), resolver.render(value, None)?);
+    for name in spec.env().keys() {
+        shared_env.insert(name.clone(), resolver.env_value(name)?);
+    }
+    for (name, service) in &spec.services {
+        for port_name in declared_ports(service).into_keys() {
+            resolver.port(&PortKey::new(name, port_name))?;
+        }
+        if service.url.is_some() {
+            resolver.url(name)?;
+        }
     }
     let built_in = built_in_variables(facts, compose.as_ref());
 
     let mut services = BTreeMap::new();
-    for (name, service) in &spec.services {
+    for name in selected {
+        let service = &spec.services[name];
         services.insert(
             name.clone(),
             resolver.service(name, service, &shared_env, &built_in)?,
@@ -248,8 +328,7 @@ fn built_in_variables(
     ]);
     if let Some(compose) = compose {
         variables.insert("COMPOSE_PROJECT_NAME".to_owned(), compose.project.clone());
-        let files: Vec<String> = compose.files.iter().map(|file| path_text(file)).collect();
-        variables.insert("COMPOSE_FILE".to_owned(), files.join(":"));
+        variables.insert("COMPOSE_FILE".to_owned(), compose.files.join(":"));
     }
     variables
 }
@@ -268,9 +347,15 @@ fn path_text(path: &Path) -> String {
 struct Resolver<'a> {
     spec: &'a ManifestSpec,
     facts: &'a StackFacts,
+    env: RefCell<HashMap<String, String>>,
+    urls: RefCell<HashMap<String, String>>,
 }
 
 impl Resolver<'_> {
+    fn path(&self, relative: &str) -> String {
+        path_text(&relative_to(&self.facts.manifest_dir, relative))
+    }
+
     fn service(
         &self,
         name: &str,
@@ -278,7 +363,7 @@ impl Resolver<'_> {
         shared_env: &BTreeMap<String, String>,
         built_in: &BTreeMap<String, String>,
     ) -> Result<ResolvedService, ResolveError> {
-        let kind = service.kind.unwrap_or(Kind::Service);
+        let kind = service.kind();
         let block = service
             .platform
             .as_ref()
@@ -300,33 +385,31 @@ impl Resolver<'_> {
                         message: "the service has no `run` command".to_owned(),
                     })?;
                 let cwd = block
-                    .and_then(|block| block.cwd.as_ref())
-                    .or(service.cwd.as_ref())
-                    .map(|cwd| relative_to(&self.facts.manifest_dir, cwd))
-                    .unwrap_or_else(|| self.facts.manifest_dir.clone());
+                    .and_then(|block| block.cwd.as_deref())
+                    .or(service.cwd.as_deref())
+                    .unwrap_or(".");
                 Driver::Run {
                     argv: self.command(run, name)?,
-                    cwd,
+                    cwd: self.path(cwd),
                 }
             }
         };
 
         let mut env = shared_env.clone();
-        let platform_env = block.map(|block| &block.env).into_iter().flatten();
-        for (key, value) in service.env.iter().chain(platform_env) {
+        let platform_env = block.map(|block| block.env()).into_iter().flatten();
+        for (key, value) in service.env().iter().chain(platform_env) {
             env.insert(key.clone(), self.render(value, Some(name))?);
         }
         env.extend(built_in.clone());
 
         let mut ports = BTreeMap::new();
         for port_name in declared_ports(service).into_keys() {
-            let key = PortKey::new(name, &port_name);
-            let number = self.port(&key)?;
+            let number = self.port(&PortKey::new(name, &port_name))?;
             ports.insert(port_name, number);
         }
 
         let url = match &service.url {
-            Some(url) => Some(self.render(url, Some(name))?),
+            Some(_) => Some(self.url(name)?),
             None => None,
         };
 
@@ -336,15 +419,16 @@ impl Resolver<'_> {
         };
 
         let after = match &service.after {
-            Some(crate::spec::AfterSpec::Map(map)) => map.clone(),
-            _ => after_targets(service)
-                .into_iter()
+            None => BTreeMap::new(),
+            Some(AfterSpec::Map(map)) => map.clone(),
+            Some(AfterSpec::List(names)) => names
+                .iter()
                 .map(|target| {
-                    let condition = match self.spec.services.get(&target).and_then(|t| t.kind) {
+                    let condition = match self.spec.services.get(target).map(ServiceSpec::kind) {
                         Some(Kind::Task) => Condition::Completed,
                         _ => Condition::Healthy,
                     };
-                    (target, condition)
+                    (target.clone(), condition)
                 })
                 .collect(),
         };
@@ -356,9 +440,11 @@ impl Resolver<'_> {
         let stop_spec = service.stop.clone().unwrap_or_default();
         let stop = Stop {
             signal: stop_spec.signal.unwrap_or(Signal::Term),
-            timeout: stop_spec
-                .timeout
-                .map_or(DEFAULT_STOP_TIMEOUT, |timeout| timeout.0),
+            timeout_ms: millis(
+                stop_spec
+                    .timeout
+                    .map_or(DEFAULT_STOP_TIMEOUT, |timeout| timeout.0),
+            ),
         };
 
         Ok(ResolvedService {
@@ -371,7 +457,7 @@ impl Resolver<'_> {
             after,
             restart,
             stop,
-            artifact: self.facts.artifacts.get(name).cloned(),
+            artifact: self.facts.artifacts.get(name).map(|path| path_text(path)),
         })
     }
 
@@ -383,7 +469,7 @@ impl Resolver<'_> {
     ) -> Result<Health, ResolveError> {
         let check = if let Some(http) = &health.http {
             let request = match http {
-                HttpSpec::Path(path) => crate::spec::HttpRequestSpec {
+                HttpSpec::Path(path) => HttpRequestSpec {
                     path: Some(path.clone()),
                     ..Default::default()
                 },
@@ -397,7 +483,7 @@ impl Resolver<'_> {
                 (None, None) => url.unwrap_or_default().to_owned(),
             };
             let mut headers = BTreeMap::new();
-            for (header, value) in &request.headers {
+            for (header, value) in request.headers() {
                 headers.insert(header.clone(), self.render(value, Some(name))?);
             }
             Check::Http {
@@ -413,10 +499,12 @@ impl Resolver<'_> {
                 },
                 expect: match &request.expect {
                     None => Expect::AnySuccess,
-                    Some(ExpectSpec::One(status)) => Expect::Statuses(vec![*status]),
-                    Some(ExpectSpec::Many(statuses)) => {
-                        Expect::Statuses(statuses.iter().map(|status| status.0).collect())
-                    }
+                    Some(ExpectSpec::One(status)) => Expect::Statuses {
+                        statuses: vec![*status],
+                    },
+                    Some(ExpectSpec::Many(statuses)) => Expect::Statuses {
+                        statuses: statuses.clone(),
+                    },
                 },
             }
         } else if let Some(tcp) = &health.tcp {
@@ -439,7 +527,7 @@ impl Resolver<'_> {
         } else if let Some(cmd) = &health.cmd {
             Check::Cmd {
                 argv: self.command(cmd, name)?,
-                cwd: self.facts.manifest_dir.clone(),
+                cwd: path_text(&self.facts.manifest_dir),
             }
         } else if let Some(pattern) = &health.log {
             Check::Log {
@@ -453,12 +541,16 @@ impl Resolver<'_> {
         };
         Ok(Health {
             check,
-            interval: health
-                .interval
-                .map_or(DEFAULT_HEALTH_INTERVAL, |interval| interval.0),
-            timeout: health
-                .timeout
-                .map_or(DEFAULT_HEALTH_TIMEOUT, |timeout| timeout.0),
+            interval_ms: millis(
+                health
+                    .interval
+                    .map_or(DEFAULT_HEALTH_INTERVAL, |interval| interval.0),
+            ),
+            timeout_ms: millis(
+                health
+                    .timeout
+                    .map_or(DEFAULT_HEALTH_TIMEOUT, |timeout| timeout.0),
+            ),
         })
     }
 
@@ -507,6 +599,38 @@ impl Resolver<'_> {
         Ok(out)
     }
 
+    fn env_value(&self, name: &str) -> Result<String, ResolveError> {
+        if let Some(value) = self.env.borrow().get(name) {
+            return Ok(value.clone());
+        }
+        let template = self
+            .spec
+            .env()
+            .get(name)
+            .map(String::as_str)
+            .unwrap_or_default();
+        let value = self.render(template, None)?;
+        self.env.borrow_mut().insert(name.to_owned(), value.clone());
+        Ok(value)
+    }
+
+    fn url(&self, service: &str) -> Result<String, ResolveError> {
+        if let Some(value) = self.urls.borrow().get(service) {
+            return Ok(value.clone());
+        }
+        let template = self
+            .spec
+            .services
+            .get(service)
+            .and_then(|spec| spec.url.as_deref())
+            .unwrap_or_default();
+        let value = self.render(template, Some(service))?;
+        self.urls
+            .borrow_mut()
+            .insert(service.to_owned(), value.clone());
+        Ok(value)
+    }
+
     fn value(&self, reference: &Reference, service: Option<&str>) -> Result<String, ResolveError> {
         let subject_name = |subject: &Subject| match subject {
             Subject::This => service.unwrap_or_default().to_owned(),
@@ -516,16 +640,7 @@ impl Resolver<'_> {
             Reference::Port { subject, port } => self
                 .port(&PortKey::new(subject_name(subject), port))?
                 .to_string(),
-            Reference::Url(subject) => {
-                let target = subject_name(subject);
-                let url = self
-                    .spec
-                    .services
-                    .get(&target)
-                    .and_then(|spec| spec.url.as_deref())
-                    .unwrap_or_default();
-                self.render(url, Some(&target))?
-            }
+            Reference::Url(subject) => self.url(&subject_name(subject))?,
             Reference::Artifact => {
                 let service = service.unwrap_or_default();
                 self.facts
@@ -534,15 +649,7 @@ impl Resolver<'_> {
                     .map(|path| path_text(path))
                     .ok_or_else(|| ResolveError::MissingArtifact(service.to_owned()))?
             }
-            Reference::Env(name) => {
-                let value = self
-                    .spec
-                    .env
-                    .get(name)
-                    .map(String::as_str)
-                    .unwrap_or_default();
-                self.render(value, None)?
-            }
+            Reference::Env(name) => self.env_value(name)?,
             Reference::StackName => self.facts.name.clone(),
             Reference::StackId => self.facts.id.clone(),
             Reference::StackDir => path_text(&self.facts.dir),

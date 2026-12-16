@@ -84,7 +84,9 @@ fn references_resolve_to_stack_facts() {
         "api".into(),
         PathBuf::from("/state/stacks/ab12cd34/artifacts/api.1"),
     );
-    let stack = manifest.resolve(&facts).unwrap();
+    let stack = manifest
+        .resolve(&facts, &support::all_services(&manifest))
+        .unwrap();
     let env = &service(&stack, "api").env;
     let expected = [
         ("SELF_PORT", "21000"),
@@ -108,7 +110,7 @@ fn references_resolve_to_stack_facts() {
     );
     assert_eq!(
         service(&stack, "api").artifact,
-        Some(PathBuf::from("/state/stacks/ab12cd34/artifacts/api.1"))
+        Some(String::from("/state/stacks/ab12cd34/artifacts/api.1"))
     );
     assert_eq!(
         service(&stack, "web").ports,
@@ -140,7 +142,9 @@ fn json_bodies_keep_single_braces() {
             method: "POST".into(),
             headers: BTreeMap::from([("Content-Type".into(), "application/json".into())]),
             body: Some(r#"{"query":"{ __typename }","port":20000}"#.into()),
-            expect: Expect::Statuses(vec![200, 204]),
+            expect: Expect::Statuses {
+                statuses: vec![200, 204]
+            },
         }
     );
 }
@@ -161,8 +165,8 @@ fn http_shorthand_is_a_get_relative_to_the_url() {
             expect: Expect::AnySuccess,
         }
     );
-    assert_eq!(health.interval, Duration::from_secs(1));
-    assert_eq!(health.timeout, Duration::from_secs(60));
+    assert_eq!(health.interval(), Duration::from_secs(1));
+    assert_eq!(health.timeout(), Duration::from_secs(60));
 }
 
 #[test]
@@ -173,7 +177,12 @@ fn http_checks_can_use_a_full_url_and_a_single_status() {
     match &service(&stack, "a").health.as_ref().unwrap().check {
         Check::Http { url, expect, .. } => {
             assert_eq!(url, "http://127.0.0.1:20000/ready");
-            assert_eq!(expect, &Expect::Statuses(vec![302]));
+            assert_eq!(
+                expect,
+                &Expect::Statuses {
+                    statuses: vec![302]
+                }
+            );
             assert!(expect.accepts(302));
             assert!(!expect.accepts(200));
         }
@@ -203,7 +212,10 @@ fn tcp_templates_that_are_not_ports_fail_to_resolve() {
         "version: 1\nname: x\nenv:\n  HOST: localhost\nservices:\n  a:\n    run: x\n    health:\n      tcp: \"{{ env.HOST }}\"\n",
     );
     let error = manifest
-        .resolve(&facts(&manifest, Platform::Linux))
+        .resolve(
+            &facts(&manifest, Platform::Linux),
+            &support::all_services(&manifest),
+        )
         .unwrap_err();
     assert!(
         matches!(error, ResolveError::InvalidTcpPort { .. }),
@@ -221,11 +233,11 @@ fn cmd_and_log_checks_resolve() {
         a.check,
         Check::Cmd {
             argv: strings(&["pg_isready", "-p", "20000"]),
-            cwd: PathBuf::from("/work/project"),
+            cwd: String::from("/work/project"),
         }
     );
-    assert_eq!(a.interval, Duration::from_millis(250));
-    assert_eq!(a.timeout, Duration::from_secs(120));
+    assert_eq!(a.interval(), Duration::from_millis(250));
+    assert_eq!(a.timeout(), Duration::from_secs(120));
     assert_eq!(
         service(&stack, "b").health.as_ref().unwrap().check,
         Check::Log {
@@ -241,14 +253,14 @@ fn durations_accept_every_unit() {
     ));
     let a = service(&stack, "a");
     assert_eq!(
-        a.health.as_ref().unwrap().interval,
+        a.health.as_ref().unwrap().interval(),
         Duration::from_millis(500)
     );
     assert_eq!(
-        a.health.as_ref().unwrap().timeout,
+        a.health.as_ref().unwrap().timeout(),
         Duration::from_secs(3600)
     );
-    assert_eq!(a.stop.timeout, Duration::from_secs(30));
+    assert_eq!(a.stop.timeout(), Duration::from_secs(30));
 }
 
 #[test]
@@ -291,7 +303,9 @@ fn template_values_stay_one_argument() {
     let mut facts = facts(&manifest, Platform::Linux);
     facts.dir = PathBuf::from("/state/with space");
     facts.name = "it's".into();
-    let stack = manifest.resolve(&facts).unwrap();
+    let stack = manifest
+        .resolve(&facts, &support::all_services(&manifest))
+        .unwrap();
     assert_eq!(
         argv(&stack, "a"),
         strings(&["tool", "--dir", "/state/with space/data", "--name=it's"])
@@ -328,7 +342,7 @@ fn defaults_depend_on_kind() {
     assert_eq!(db.kind, Kind::Service);
     assert_eq!(db.restart, Restart::OnFailure);
     assert_eq!(db.stop.signal, Signal::Term);
-    assert_eq!(db.stop.timeout, Duration::from_secs(10));
+    assert_eq!(db.stop.timeout(), Duration::from_secs(10));
     let migrate = service(&stack, "migrate");
     assert_eq!(migrate.kind, Kind::Task);
     assert_eq!(migrate.restart, Restart::Never);
@@ -346,8 +360,8 @@ fn cwd_is_relative_to_the_manifest() {
         Driver::Run { cwd, .. } => cwd.clone(),
         other => panic!("{other:?}"),
     };
-    assert_eq!(cwd("a"), PathBuf::from("/work/project"));
-    assert_eq!(cwd("b"), PathBuf::from("/work/project/web"));
+    assert_eq!(cwd("a"), String::from("/work/project"));
+    assert_eq!(cwd("b"), String::from("/work/project/web"));
 }
 
 #[test]
@@ -397,8 +411,8 @@ fn compose_manifests_get_a_project_per_stack() {
     assert_eq!(
         compose.files,
         vec![
-            PathBuf::from("/work/project/compose.yml"),
-            PathBuf::from("/work/shared/extra.yml")
+            String::from("/work/project/compose.yml"),
+            String::from("/work/shared/extra.yml")
         ]
     );
     assert_eq!(compose.command, strings(&["podman", "compose"]));
@@ -426,7 +440,7 @@ fn compose_defaults_to_docker_compose() {
     assert_eq!(compose.command, strings(&["docker", "compose"]));
     assert_eq!(
         compose.files,
-        vec![PathBuf::from("/work/project/compose.yml")]
+        vec![String::from("/work/project/compose.yml")]
     );
 }
 
@@ -437,14 +451,17 @@ fn the_current_platform_block_is_merged() {
     let manifest = valid(PLATFORM_MANIFEST);
 
     let mac = manifest
-        .resolve(&facts(&manifest, Platform::Macos))
+        .resolve(
+            &facts(&manifest, Platform::Macos),
+            &support::all_services(&manifest),
+        )
         .unwrap();
     let api = service(&mac, "api");
     assert_eq!(
         api.driver,
         Driver::Run {
             argv: strings(&["base"]),
-            cwd: PathBuf::from("/work/project/base-dir")
+            cwd: String::from("/work/project/base-dir")
         }
     );
     assert_eq!(api.env["SHARED"], "mac");
@@ -452,14 +469,17 @@ fn the_current_platform_block_is_merged() {
     assert_eq!(api.env["KEEP"], "kept");
 
     let linux = manifest
-        .resolve(&facts(&manifest, Platform::Linux))
+        .resolve(
+            &facts(&manifest, Platform::Linux),
+            &support::all_services(&manifest),
+        )
         .unwrap();
     let api = service(&linux, "api");
     assert_eq!(
         api.driver,
         Driver::Run {
             argv: strings(&["linux-run", "--flag"]),
-            cwd: PathBuf::from("/work/project/linux-dir")
+            cwd: String::from("/work/project/linux-dir")
         }
     );
     assert_eq!(api.env["SHARED"], "linux");
@@ -469,12 +489,29 @@ fn the_current_platform_block_is_merged() {
 
 #[test]
 fn platform_block_references_are_checked_on_every_platform() {
-    support::assert_problem(
-        &manifest_with(
-            "  a:\n    run: x\n    platform:\n      macos:\n        env:\n          P: \"{{ ghost.port }}\"\n",
+    let problems = support::problems(&manifest_with(
+        "  a:\n    run: x\n    platform:\n      macos:\n        env:\n          P: \"{{ ghost.port }}\"\n      linux:\n        run: \"{{ phantom.url }}\"\n",
+    ));
+    let found = |path: &str, fragment: &str| {
+        problems
+            .iter()
+            .any(|problem| problem.path == path && problem.message.contains(fragment))
+    };
+    assert!(
+        found(
+            "services.a.platform.macos.env.P",
+            "there is no service `ghost`"
         ),
-        "services.a.platform.macos.env.P",
-        "there is no service `ghost`",
+        "{}",
+        support::render(&problems)
+    );
+    assert!(
+        found(
+            "services.a.platform.linux.run",
+            "there is no service `phantom`"
+        ),
+        "{}",
+        support::render(&problems)
     );
 }
 
@@ -485,7 +522,9 @@ fn missing_ports_and_artifacts_are_resolve_errors() {
     ));
     let mut without_artifact = facts(&manifest, Platform::Linux);
     assert_eq!(
-        manifest.resolve(&without_artifact).unwrap_err(),
+        manifest
+            .resolve(&without_artifact, &support::all_services(&manifest))
+            .unwrap_err(),
         ResolveError::MissingArtifact("a".into())
     );
     without_artifact
@@ -493,7 +532,9 @@ fn missing_ports_and_artifacts_are_resolve_errors() {
         .insert("a".into(), "/pinned/a.1".into());
     without_artifact.ports.clear();
     assert_eq!(
-        manifest.resolve(&without_artifact).unwrap_err(),
+        manifest
+            .resolve(&without_artifact, &support::all_services(&manifest))
+            .unwrap_err(),
         ResolveError::MissingPort(PortKey::new("a", "main"))
     );
 }
@@ -555,9 +596,89 @@ fn resolved_stacks_round_trip_through_json() {
     let stack = resolve(&manifest_with(
         "  a:\n    run: x\n    port: 4000\n    url: \"http://127.0.0.1:{{ self.port }}\"\n    health:\n      http: /healthz\n",
     ));
-    let json = serde_json::to_value(&stack).unwrap();
-    assert_eq!(json["services"]["a"]["health"]["interval_ms"], 1000);
-    assert_eq!(json["services"]["a"]["driver"]["type"], "run");
-    let back: stako_manifest::ResolvedStack = serde_json::from_value(json).unwrap();
+    let json = arri::json::to_string(&stack).unwrap();
+    assert!(json.contains(r#""interval_ms":1000"#), "{json}");
+    assert!(json.contains(r#""driver":{"type":"run""#), "{json}");
+    assert!(
+        json.contains(r#""expect":{"type":"any_success"}"#),
+        "{json}"
+    );
+    let back: stako_manifest::ResolvedStack = arri::json::from_str(&json).unwrap();
     assert_eq!(back, stack);
+}
+
+#[test]
+fn profiles_only_need_artifacts_for_the_services_they_start() {
+    let manifest = valid(
+        "version: 1\nname: x\nenv:\n  API: \"{{ api.url }}\"\nservices:\n  db:\n    run: x\n    port: 5432\n  api:\n    build: make\n    artifact: out/api\n    run: \"{{ self.artifact }}\"\n    port: 4000\n    url: \"http://127.0.0.1:{{ self.port }}\"\nprofiles:\n  test: [db]\n",
+    );
+    let facts = facts(&manifest, Platform::Linux);
+    let selected = manifest.profile_services(Some("test")).unwrap();
+    let stack = manifest.resolve(&facts, &selected).unwrap();
+    assert_eq!(stack.services.keys().collect::<Vec<_>>(), ["db"]);
+    assert_eq!(stack.client_env["API"], "http://127.0.0.1:20000");
+    assert_eq!(service(&stack, "db").env["API"], "http://127.0.0.1:20000");
+    assert_eq!(
+        manifest
+            .resolve(&facts, &support::all_services(&manifest))
+            .unwrap_err(),
+        ResolveError::MissingArtifact("api".into())
+    );
+}
+
+#[test]
+fn unselected_services_still_need_ports() {
+    let manifest = valid(&manifest_with(
+        "  a:\n    run: x\n  b:\n    run: x\n    port: 4000\n",
+    ));
+    let mut facts = facts(&manifest, Platform::Linux);
+    facts.ports.clear();
+    let selected = ["a".to_owned()].into();
+    assert_eq!(
+        manifest.resolve(&facts, &selected).unwrap_err(),
+        ResolveError::MissingPort(PortKey::new("b", "main"))
+    );
+}
+
+#[test]
+fn selecting_an_unknown_service_is_an_error() {
+    let manifest = valid(&manifest_with("  a:\n    run: x\n"));
+    let selected = ["ghost".to_owned()].into();
+    assert_eq!(
+        manifest
+            .resolve(&facts(&manifest, Platform::Linux), &selected)
+            .unwrap_err(),
+        ResolveError::UnknownService("ghost".into())
+    );
+}
+
+#[test]
+fn text_fields_keep_scalars_as_written() {
+    for word in ["y", "yes", "on", "no", "off", "123", "0755", "1.50", "true"] {
+        let stack = resolve(&manifest_with(&format!(
+            "  a:\n    run: {word}\n    env:\n      C: {word}\n"
+        )));
+        let a = service(&stack, "a");
+        assert_eq!(a.env["C"], word);
+        match &a.driver {
+            Driver::Run { argv, .. } => assert_eq!(argv, &[word.to_owned()]),
+            other => panic!("{other:?}"),
+        }
+    }
+    let stack = resolve(&manifest_with("  a:\n    run: [sleep, 10]\n"));
+    match &service(&stack, "a").driver {
+        Driver::Run { argv, .. } => assert_eq!(argv, &["sleep", "10"]),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn the_documented_escapes_load() {
+    let stack = resolve(&manifest_with(
+        "  a:\n    run: x\n    env:\n      PLAIN: \\{{ not a template }}\n      SINGLE: 'echo \\{{ not a template }}'\n      DOUBLE: \"echo \\\\{{ not a template }}\"\n",
+    ));
+    let env = &service(&stack, "a").env;
+    assert_eq!(env["PLAIN"], "{{ not a template }}");
+    assert_eq!(env["SINGLE"], "echo {{ not a template }}");
+    assert_eq!(env["DOUBLE"], "echo {{ not a template }}");
 }

@@ -2,12 +2,18 @@ use std::fmt;
 use std::io;
 use std::path::PathBuf;
 
-use serde::Serialize;
+use arri::{Arri, PathSegment};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+use crate::yaml::display_path;
+
+/// One problem found in a manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Arri)]
 pub struct Problem {
+    /// The field the problem is in, such as `services.api.after[0]`. Empty for the whole file.
     pub path: String,
-    pub line: Option<usize>,
+    /// The 1-based line the field is on, when it is known.
+    pub line: Option<u32>,
+    /// What is wrong, and how to fix it.
     pub message: String,
 }
 
@@ -19,6 +25,26 @@ impl Problem {
             message: message.into(),
         }
     }
+
+    pub(crate) fn at(
+        path: &[PathSegment],
+        line: Option<usize>,
+        message: impl Into<String>,
+    ) -> Problem {
+        Problem {
+            path: display_path(path),
+            line: line.map(line_number),
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn at_line(line: usize, message: impl Into<String>) -> Problem {
+        Problem::at(&[], Some(line), message)
+    }
+}
+
+pub(crate) fn line_number(line: usize) -> u32 {
+    u32::try_from(line).unwrap_or(u32::MAX)
 }
 
 impl fmt::Display for Problem {

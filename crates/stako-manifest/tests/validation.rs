@@ -13,14 +13,18 @@ fn required_fields_must_be_present() {
     assert_problem(
         "name: x\nservices:\n  a:\n    run: x\n",
         "",
-        "missing field `version`",
+        "missing required field \"version\"",
     );
     assert_problem(
         "version: 1\nservices:\n  a:\n    run: x\n",
         "",
-        "missing field `name`",
+        "missing required field \"name\"",
     );
-    assert_problem("version: 1\nname: x\n", "", "missing field `services`");
+    assert_problem(
+        "version: 1\nname: x\n",
+        "",
+        "missing required field \"services\"",
+    );
 }
 
 #[test]
@@ -821,4 +825,179 @@ fn errors_name_the_file_the_line_the_field_and_the_reason() {
         ),
         "{text}"
     );
+}
+
+#[test]
+fn broken_templates_are_rejected_where_templates_are_forbidden() {
+    let broken = ["{{ stack.host }}", "{{ stack.dir", "{{ }}"];
+    for template in broken {
+        let quoted = format!("\"x{template}\"");
+        let service_cases = [
+            (
+                format!("    build: {quoted}\n"),
+                "services.a.build",
+                "`build`",
+            ),
+            (
+                format!("    build: make\n    artifact: {quoted}\n"),
+                "services.a.artifact",
+                "`artifact`",
+            ),
+            (format!("    cwd: {quoted}\n"), "services.a.cwd", "`cwd`"),
+            (
+                format!("    platform:\n      linux:\n        cwd: {quoted}\n"),
+                "services.a.platform.linux.cwd",
+                "`cwd`",
+            ),
+        ];
+        for (fields, path, field) in service_cases {
+            assert_problem(
+                &manifest_with(&format!("  a:\n    run: x\n{fields}")),
+                path,
+                &format!("templates are not allowed in {field}"),
+            );
+        }
+        let compose_cases = [
+            (
+                format!("compose:\n  file: {quoted}\n"),
+                "compose.file",
+                "`compose.file`",
+            ),
+            (
+                format!("compose:\n  file: c.yml\n  command: {quoted}\n"),
+                "compose.command",
+                "`compose.command`",
+            ),
+        ];
+        for (section, path, field) in compose_cases {
+            assert_problem(
+                &format!("version: 1\nname: x\n{section}services:\n  a:\n    run: x\n"),
+                path,
+                &format!("templates are not allowed in {field}"),
+            );
+        }
+        assert_problem(
+            &format!(
+                "version: 1\nname: x\ncompose:\n  file: c.yml\nservices:\n  db:\n    compose: {quoted}\n"
+            ),
+            "services.db.compose",
+            "templates are not allowed in `compose`",
+        );
+    }
+}
+
+#[test]
+fn stop_timeout_must_be_positive() {
+    assert_problem(
+        &manifest_with("  a:\n    run: x\n    stop:\n      timeout: 0s\n"),
+        "services.a.stop.timeout",
+        "longer than zero",
+    );
+}
+
+fn only_problem(yaml: &str) -> stako_manifest::Problem {
+    let problems = problems(yaml);
+    assert_eq!(problems.len(), 1, "{}", render(&problems));
+    problems.into_iter().next().unwrap()
+}
+
+#[test]
+fn template_errors_cause_no_follow_on_errors() {
+    let cases = [
+        ("    run: \"echo {{ self.port\"\n", "services.a.run"),
+        (
+            "    health:\n      tcp: \"{{ self.port\"\n",
+            "services.a.health.tcp",
+        ),
+        (
+            "    health:\n      log: \"{{ x\"\n",
+            "services.a.health.log",
+        ),
+        (
+            "    health:\n      http:\n        url: http://x\n        method: \"{{ bad }}\"\n",
+            "services.a.health.http.method",
+        ),
+    ];
+    for (fields, path) in cases {
+        let problem = only_problem(&manifest_with(
+            &format!("  a:\n    run: x\n{fields}").replace("    run: x\n    run:", "    run:"),
+        ));
+        assert_eq!(problem.path, path);
+    }
+}
+
+#[test]
+fn an_unclosed_template_before_a_later_one_is_reported_as_unclosed() {
+    assert_problem(
+        &manifest_with(
+            "  a:\n    run: x\n    port: 1\n    env:\n      X: \"{{ a.port {{ a.port }}\"\n",
+        ),
+        "services.a.env.X",
+        "never closed",
+    );
+}
+
+#[test]
+fn statuses_in_a_list_are_checked() {
+    for status in ["-1", "700", "abc"] {
+        assert_problem(
+            &manifest_with(&format!(
+                "  a:\n    run: x\n    health:\n      http:\n        url: http://x\n        expect: [200, {status}]\n"
+            )),
+            "services.a.health.http.expect[1]",
+            "an HTTP status from 100 to 599",
+        );
+    }
+}
+
+#[test]
+fn ports_are_still_checked_when_port_is_also_set() {
+    assert_problem(
+        &manifest_with("  a:\n    run: x\n    port: 4000\n    ports:\n      admin: 4000\n"),
+        "services.a.ports.admin",
+        "two ports can't share a default",
+    );
+}
+
+#[test]
+fn empty_values_are_not_text() {
+    let problem = only_problem(&manifest_with("  a:\n    run: x\n    env:\n      X:\n"));
+    assert_eq!(problem.path, "services.a.env.X");
+    assert_eq!(problem.message, "expected text but found an empty value");
+    let problem = only_problem(&manifest_with("  a:\n    run: ~\n"));
+    assert_eq!(problem.path, "services.a.run");
+    assert_eq!(
+        problem.message,
+        "expected text or a list of text but found an empty value"
+    );
+}
+
+#[test]
+fn unknown_keys_containing_dots_keep_their_name() {
+    let problem = only_problem("version: 1\nname: x\nfoo.bar: 1\nservices:\n  a:\n    run: x\n");
+    assert_eq!(problem.path, "\"foo.bar\"");
+    assert!(
+        problem
+            .message
+            .starts_with("unknown field `foo.bar`, expected one of `version`"),
+        "{}",
+        problem.message
+    );
+}
+
+#[test]
+fn nested_duplicate_keys_report_their_path_and_line() {
+    let problem = only_problem(&manifest_with(
+        "  a:\n    run: x\n    port: 1\n    port: 2\n",
+    ));
+    assert_eq!(problem.path, "services.a.port");
+    assert_eq!(problem.line, Some(7));
+    assert!(problem.message.contains("duplicate key `port`"));
+}
+
+#[test]
+fn a_manifest_is_one_document() {
+    let problem =
+        only_problem("version: 1\nname: x\nservices:\n  a:\n    run: x\n---\nversion: 1\n");
+    assert!(problem.message.contains("more than one"));
 }

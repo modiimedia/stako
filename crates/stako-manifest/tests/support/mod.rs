@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use stako_manifest::{
@@ -75,7 +75,7 @@ pub fn facts(manifest: &Manifest, platform: Platform) -> StackFacts {
 pub fn resolve(yaml: &str) -> ResolvedStack {
     let manifest = valid(yaml);
     manifest
-        .resolve(&facts(&manifest, Platform::Linux))
+        .resolve(&facts(&manifest, Platform::Linux), &all_services(&manifest))
         .expect("the manifest should resolve")
 }
 
@@ -88,4 +88,8 @@ pub fn service<'a>(stack: &'a ResolvedStack, name: &str) -> &'a ResolvedService 
 
 pub fn manifest_with(services: &str) -> String {
     format!("version: 1\nname: test\nservices:\n{services}")
+}
+
+pub fn all_services(manifest: &Manifest) -> BTreeSet<String> {
+    manifest.profile_services(None).unwrap()
 }

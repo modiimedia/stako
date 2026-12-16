@@ -14,9 +14,9 @@ The schema it implements is [`docs/manifest.md`](../manifest.md).
 | `Manifest::parse(source, path) -> Result<Manifest, LoadError>` | The same from a string; `path` is only used in errors and for `dir()`. |
 | `MANIFEST_FILE` | `"stako.yaml"`. |
 | `LoadError` | `NotFound { start }`, `Read { path, source }`, or `Invalid { file, problems }`. Its `Display` prints one line per problem as `file:line: field.path: reason`. |
-| `Problem { path, line, message }` | One validation problem. `path` is a field path such as `services.api.after[0]`; `line` is 1-based. Serializable, for `stako validate --json`. |
+| `Problem { path, line, message }` | One validation problem. `path` is a field path such as `services.api.after[0]`; `line: Option<u32>` is 1-based. Derives `arri::Arri`, for `stako validate --json`. |
 
-A `Manifest` that exists is valid: every rule in the spec has been checked, and every problem was reported at once (apart from a wrong value type, which stops parsing).
+A `Manifest` that exists is valid: every rule in the spec has been checked, and every problem was reported at once. The exceptions: invalid YAML or a duplicate key stops before anything else is checked, and a value of the wrong shape (such as text where a list is expected) is reported on its own, together with any unknown fields, because the rules need a decoded manifest.
 
 ## Reading a manifest
 
@@ -31,7 +31,7 @@ A `Manifest` that exists is valid: every rule in the spec has been checked, and 
 
 ## Resolving a stack
 
-`Manifest::resolve(&StackFacts) -> Result<ResolvedStack, ResolveError>` fills in every template for one stack.
+`Manifest::resolve(&StackFacts, &BTreeSet<String>) -> Result<ResolvedStack, ResolveError>` fills in every template for one stack. The set is the services to start, normally from `profile_services`.
 
 `StackFacts` holds what only the caller knows:
 
@@ -45,26 +45,22 @@ A `Manifest` that exists is valid: every rule in the spec has been checked, and 
 
 `ResolvedStack` has:
 
-- `services: BTreeMap<String, ResolvedService>`, for **every** service, whether or not a profile starts it;
+- `services: BTreeMap<String, ResolvedService>`, for the selected services only. Ports, URLs and `env` values are still resolved for every service, so references to unselected services work and a missing port is an error either way, but only selected services need a pinned artifact;
 - `client_env`: the top-level `env` plus the built-in variables, for `exec`, `run` and `env`;
 - `compose: Option<ResolvedCompose>` with `project` (`stako-<id>`), absolute `files` and the `command` argv.
 
-`ResolvedService` has `kind`, `driver` (`Driver::Run { argv, cwd }` or `Driver::Compose { service }`), `env` (the full environment: top-level, service, platform block, then built-ins), `url`, `ports` (port name → number), `health`, `after` (service → `Condition`, with list shorthand expanded), `restart`, `stop` (`signal`, `timeout`) and `artifact` (the pinned path, if given). Defaults from the spec are already applied, and the current platform's block is already merged.
+`ResolvedService` has `kind`, `driver` (`Driver::Run { argv, cwd }` or `Driver::Compose { service }`), `env` (the full environment: top-level, service, platform block, then built-ins), `url`, `ports` (port name → number), `health`, `after` (service → `Condition`, with list shorthand expanded), `restart`, `stop` (`signal`, `timeout_ms`) and `artifact` (the pinned path, if given). Defaults from the spec are already applied, and the current platform's block is already merged.
 
-`Health` is `{ check, interval, timeout }`, where `check` is one of:
+`Health` is `{ check, interval_ms, timeout_ms }` (with `interval()` and `timeout()` returning `Duration`), where `check` is one of:
 
-- `Check::Http { url, method, headers, body, expect }`: `url` is absolute, a path having been joined to the service's `url`. `Expect::accepts(status)` applies the `expect` rule, any 2xx by default.
+- `Check::Http { url, method, headers, body, expect }`: `url` is absolute, a path having been joined to the service's `url`. `expect` is `Expect::AnySuccess` (any 2xx, the default) or `Expect::Statuses { statuses }`; `Expect::accepts(status)` applies it.
 - `Check::Tcp { port }`
 - `Check::Cmd { argv, cwd }`: run in the manifest directory with the service's `env`.
 - `Check::Log { pattern }`: a regular expression.
 
-All resolved types implement `Serialize` and `Deserialize`, so the supervisor can write them to the stack directory and the CLI can print them. Durations are written as `*_ms` integers.
+All resolved types derive `arri::Arri`, so the supervisor can write them to the stack directory with `arri::json::to_string` and read them back with `arri::json::from_str`, and the CLI can print them. arri has no impls for `PathBuf` or `Duration`, so paths are absolute `String`s and durations are `u32` milliseconds in `*_ms` fields. The enums `Driver`, `Check` and `Expect` are written with a `type` field, such as `{"type":"run","argv":[…],"cwd":"…"}`.
 
-`ResolveError` is only returned for facts that don't match the manifest: `MissingPort`, `MissingArtifact` (a service uses `{{ self.artifact }}` but no pinned path was given), or `InvalidTcpPort` (a `tcp` template that didn't resolve to a port).
-
-## Schema
-
-`json_schema() -> serde_json::Value` returns the manifest's JSON Schema (draft 2020-12), for `stako schema`. Field descriptions come from the doc comments in `src/spec.rs`, so keep them in step with `docs/manifest.md`.
+`ResolveError` is only returned for facts that don't match the manifest: `MissingPort`, `MissingArtifact` (a selected service uses `{{ self.artifact }}` but no pinned path was given), `UnknownService` (the selected set names a service the manifest doesn't have), or `InvalidTcpPort` (a `tcp` template that didn't resolve to a port).
 
 ## Example
 
@@ -84,18 +80,20 @@ let ports = requests
 
 let to_start = manifest.profile_services(Some("test"))?;
 
-let stack = manifest.resolve(&StackFacts {
-    name: "shopfront-x1y2".into(),
-    id: "ab12cd34".into(),
-    dir: "/home/me/.local/state/stako/stacks/ab12cd34".into(),
-    manifest_dir: manifest.dir().to_path_buf(),
-    ports,
-    platform: Platform::current(),
-    artifacts: BTreeMap::new(),
-})?;
+let stack = manifest.resolve(
+    &StackFacts {
+        name: "shopfront-x1y2".into(),
+        id: "ab12cd34".into(),
+        dir: "/home/me/.local/state/stako/stacks/ab12cd34".into(),
+        manifest_dir: manifest.dir().to_path_buf(),
+        ports,
+        platform: Platform::current(),
+        artifacts: BTreeMap::new(),
+    },
+    &to_start,
+)?;
 
-for name in &to_start {
-    let service = &stack.services[name];
+for (name, service) in &stack.services {
     println!("{name}: {:?} after {:?}", service.driver, service.after);
 }
 ```
@@ -104,8 +102,11 @@ for name in &to_start {
 
 | File | Holds |
 |---|---|
-| `spec.rs` | The serde and schemars types for the YAML, with the shorthand forms. Crate-private. |
-| `load.rs`, `lines.rs` | Reading and parsing, unknown-field collection, and mapping field paths to line numbers. |
+| `yaml.rs` | Parsing with `saphyr` into a small tree that keeps line numbers, the YAML 1.2 core-schema null rule, duplicate-key reporting, and mapping field paths to lines. |
+| `decoder.rs` | An `arri::Decoder` over that tree. Scalars are read as written, so text fields keep `yes` or `0755` unchanged. |
+| `spec.rs` | The arri types for the YAML, with hand-written `Decode` impls for the shorthand forms. Crate-private. |
+| `unknown.rs` | A separate pass over the tree that reports every unknown field, platform blocks included. |
+| `load.rs` | Finding and reading the file, and running the passes above, decoding and validation. |
 | `validate.rs`, `graph.rs` | Every validation rule, and cycle finding for `after` and templates. |
 | `template.rs` | Parsing `{{ … }}`, and splitting string commands with templates kept whole. |
 | `resolve.rs` | Resolution and the resolved types. |

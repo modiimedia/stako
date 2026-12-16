@@ -30,6 +30,15 @@ profiles: { … }            # optional: named subsets of services
 | `env` | map | no | Variables given to every service and to every command run with `stako exec` or `stako run`. See [Environment](#environment). |
 | `profiles` | map | no | Profile name → list of service names. Profile names follow the same rules as `name`. See [Profiles](#profiles). |
 
+### Values
+
+stako reads YAML with the YAML 1.2 core schema, and a field that expects text takes a value's text exactly as written:
+
+- Only `true` and `false` are booleans. `y`, `yes`, `no`, `on` and `off` are ordinary text, so `run: yes` runs `yes`.
+- A number in a text field keeps its spelling: `run: 123` runs `123`, and `env: { MODE: 0755 }` sets `MODE` to `0755`, not `493`. The same goes for list items, so `run: [sleep, 10]` works.
+- `~`, `null` and a missing value are empty. An empty value where text is expected is an error that names the field, such as `services.api.env.TOKEN: expected text but found an empty value`. Write `""` for an empty string.
+- Number fields, such as `port` and `version`, also accept a quoted number, such as `port: "4000"`.
+
 ## Services
 
 ```yaml
@@ -65,7 +74,7 @@ Durations, such as `interval`, `timeout` and `stop.timeout`, are a whole number 
 | `after` | map or list | — | What must be true before this service starts. See [Dependencies](#dependencies). |
 | `health` | object | — | How to tell the service is ready. Not allowed on tasks. See [Health checks](#health-checks). |
 | `restart` | `on-failure`, `always` or `never` | `on-failure` for services, `never` for tasks | When to restart the service after it exits. |
-| `stop` | object | `{ signal: SIGTERM, timeout: 10s }` | How to stop it. After `timeout`, stako sends `SIGKILL`. `signal` is one of `SIGTERM`, `SIGINT`, `SIGQUIT`, `SIGHUP`, `SIGKILL`, `SIGUSR1` and `SIGUSR2`. For `compose:` services only `timeout` applies. |
+| `stop` | object | `{ signal: SIGTERM, timeout: 10s }` | How to stop it. After `timeout`, which must be longer than zero, stako sends `SIGKILL`. `signal` is one of `SIGTERM`, `SIGINT`, `SIGQUIT`, `SIGHUP`, `SIGKILL`, `SIGUSR1` and `SIGUSR2`. For `compose:` services only `timeout` applies. |
 | `platform` | object | — | Overrides for one platform. See [Platforms](#platforms). |
 
 ## Commands
@@ -75,6 +84,7 @@ Durations, such as `interval`, `timeout` and `stop.timeout`, are a whole number 
 - **A string** is split into arguments like a shell command line, with quotes respected, but **no shell runs**: no pipes, redirects, globs or `$VAR` expansion.
 - **A list** is used as the argument vector exactly as written.
 - Use `["sh", "-c", "…"]` when you need a shell.
+- List items are text, so numbers in them keep their spelling: `[sleep, 10]` runs `sleep 10`.
 - Templates in a string are filled in after it is split, so a value with spaces in it, such as `{{ stack.dir }}`, stays one argument.
 
 `run` runs in `cwd`. `build` and `health.cmd` always run in the manifest's directory.
@@ -162,7 +172,16 @@ Ports are not set automatically. Anything that needs a port, a Compose file incl
 
 ## Templates
 
-String values can reference other values with `{{ … }}`. Spaces inside the braces are optional. Single braces are ordinary text, so JSON and GraphQL bodies need no escaping. Write `\{{` for a literal `{{`; any other backslash is ordinary text. A `{{` that is never closed is an error.
+String values can reference other values with `{{ … }}`. Spaces inside the braces are optional. Single braces are ordinary text, so JSON and GraphQL bodies need no escaping. Write `\{{` for a literal `{{`; any other backslash is ordinary text. A `{{` that is never closed is an error, even if a later `{{ … }}` is closed.
+
+Put `\{{` in a plain scalar or in single quotes. Inside YAML double quotes, `\{` is an invalid YAML escape, so write `\\{{` there:
+
+```yaml
+env:
+  PLAIN: \{{ not a template }}
+  SINGLE: 'echo \{{ not a template }}'
+  DOUBLE: "echo \\{{ not a template }}"
+```
 
 | Reference | Value |
 |---|---|
@@ -322,16 +341,17 @@ A manifest fails to load if:
 - a service has no driver, or both `run` and `compose`;
 - a `compose:` service is used without a top-level `compose`, or sets `build`, `artifact`, `cwd` or `stop.signal`, or a platform block sets `run` on a service without `run`;
 - a command is empty or has an unclosed quote;
+- a value is empty where text is expected;
 - a service sets both `port` and `ports`;
-- a reference names something that isn't declared, a template appears where templates aren't allowed, or references form a cycle;
+- a reference names something that isn't declared, a template, or a broken `{{`, appears where templates aren't allowed, or references form a cycle;
 - `after` names an unknown service or the same service twice, asks a task to be `healthy` or `started`, asks a service to be `completed`, or forms a cycle;
-- a task has a `health` check, a check sets no check type or more than one, or a duration is zero;
+- a task has a `health` check, a check sets no check type or more than one, or a duration (including `stop.timeout`) is zero;
 - a `tcp` check without templates isn't a port, or a `log` pattern without templates isn't a valid regular expression;
 - an `http` check uses `path` on a service without `url`, or sets both or neither of `path` and `url`;
 - `artifact` is used without `build`, or `{{ self.artifact }}` without `artifact`;
 - two ports share a default, the manifest declares more than 100 ports, or a profile names an unknown service.
 
-Every problem is reported at once, each with the file, line, field path and reason. The one exception is a value of the wrong type, which stops parsing: it is reported with the unknown fields found before it, and the rest of the checks run once it is fixed.
+Every problem is reported at once, each with the file, line, field path and reason. There are two exceptions. Invalid YAML or a repeated key is reported on its own. A value of the wrong type, such as text where a list is expected, is reported with every unknown field in the file, and the rest of the checks run once it is fixed.
 
 ## Not in version 1
 

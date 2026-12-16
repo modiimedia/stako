@@ -1,9 +1,10 @@
 mod support;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use stako_manifest::{
-    Check, Condition, Driver, LoadError, Manifest, Platform, ResolvedStack, StackFacts, json_schema,
+    Check, Condition, Driver, LoadError, Manifest, Platform, ResolvedStack, StackFacts,
 };
 
 fn example_dir() -> PathBuf {
@@ -14,25 +15,25 @@ fn example() -> Manifest {
     Manifest::load(&example_dir().join("stako.yaml")).unwrap_or_else(|error| panic!("{error}"))
 }
 
-fn example_facts(manifest: &Manifest) -> StackFacts {
+fn example_facts(manifest: &Manifest, artifacts: bool) -> StackFacts {
     let mut facts = support::facts(manifest, Platform::current());
     facts.manifest_dir = manifest.dir().to_path_buf();
-    for target in manifest.builds().iter().flat_map(|build| &build.targets) {
-        facts.artifacts.insert(
-            target.service.clone(),
-            facts
-                .dir
-                .join("artifacts")
-                .join(format!("{}.1", target.service)),
-        );
+    if artifacts {
+        for target in manifest.builds().iter().flat_map(|build| &build.targets) {
+            facts.artifacts.insert(
+                target.service.clone(),
+                facts
+                    .dir
+                    .join("artifacts")
+                    .join(format!("{}.1", target.service)),
+            );
+        }
     }
     facts
 }
 
-fn resolved() -> (Manifest, ResolvedStack) {
-    let manifest = example();
-    let stack = manifest.resolve(&example_facts(&manifest)).unwrap();
-    (manifest, stack)
+fn dir_text(manifest: &Manifest) -> String {
+    manifest.dir().to_string_lossy().into_owned()
 }
 
 #[test]
@@ -66,22 +67,14 @@ fn a_missing_manifest_is_reported() {
 }
 
 #[test]
-fn the_example_validates_against_the_json_schema() {
-    let source = std::fs::read_to_string(example_dir().join("stako.yaml")).unwrap();
-    let document: serde_json::Value = serde_saphyr::from_str(&source).unwrap();
-    let schema = json_schema();
-    let validator = jsonschema::validator_for(&schema).unwrap();
-    let errors: Vec<String> = validator
-        .iter_errors(&document)
-        .map(|error| format!("{} at {}", error, error.instance_path()))
-        .collect();
-    assert!(errors.is_empty(), "{errors:#?}");
-}
-
-#[test]
 fn the_example_resolves_in_full() {
-    let (manifest, stack) = resolved();
-    assert_eq!(manifest.profile_services(None).unwrap().len(), 5);
+    let manifest = example();
+    let all = manifest.profile_services(None).unwrap();
+    assert_eq!(all.len(), 5);
+    let stack: ResolvedStack = manifest
+        .resolve(&example_facts(&manifest, true), &all)
+        .unwrap();
+    assert_eq!(stack.services.len(), 5);
 
     let ports: Vec<(String, String, u16)> = manifest
         .port_requests()
@@ -109,36 +102,32 @@ fn the_example_resolves_in_full() {
     assert_eq!(env["COMPOSE_PROJECT_NAME"], "stako-ab12cd34");
     assert_eq!(
         env["COMPOSE_FILE"],
-        manifest.dir().join("docker-compose.yml").to_string_lossy()
+        format!("{}/docker-compose.yml", dir_text(&manifest))
     );
 
     let api = &stack.services["api"];
     assert_eq!(api.url.as_deref(), Some("http://127.0.0.1:20000"));
     assert_eq!(api.env["PORT"], "20000");
     assert_eq!(api.env["DATABASE_URL"], env["DATABASE_URL"]);
-    match &api.driver {
-        Driver::Run { argv, cwd } => {
-            assert_eq!(
-                argv,
-                &vec!["/state/stacks/ab12cd34/artifacts/api.1".to_owned()]
-            );
-            assert_eq!(cwd, manifest.dir());
+    assert_eq!(
+        api.driver,
+        Driver::Run {
+            argv: vec!["/state/stacks/ab12cd34/artifacts/api.1".to_owned()],
+            cwd: dir_text(&manifest),
         }
-        other => panic!("{other:?}"),
-    }
+    );
     assert_eq!(
         api.after,
-        [
+        BTreeMap::from([
             ("migrate".to_owned(), Condition::Completed),
             ("redis".to_owned(), Condition::Healthy)
-        ]
-        .into()
+        ])
     );
     let health = api.health.as_ref().unwrap();
     assert!(
         matches!(&health.check, Check::Http { url, .. } if url == "http://127.0.0.1:20000/healthz")
     );
-    assert_eq!(health.interval.as_millis(), 500);
+    assert_eq!(health.interval_ms, 500);
 
     let redis = &stack.services["redis"];
     assert_eq!(
@@ -152,11 +141,10 @@ fn the_example_resolves_in_full() {
         Check::Tcp { port: 20002 }
     );
 
-    let postgres = &stack.services["postgres"];
-    match &postgres.health.as_ref().unwrap().check {
+    match &stack.services["postgres"].health.as_ref().unwrap().check {
         Check::Cmd { argv, cwd } => {
             assert_eq!(argv[..4], ["docker", "compose", "exec", "-T"]);
-            assert_eq!(cwd, manifest.dir());
+            assert_eq!(cwd, &dir_text(&manifest));
         }
         other => panic!("{other:?}"),
     }
@@ -174,14 +162,23 @@ fn the_example_resolves_in_full() {
 }
 
 #[test]
-fn the_example_resolves_with_the_test_profile() {
-    let (manifest, stack) = resolved();
-    let selected: Vec<String> = manifest
-        .profile_services(Some("test"))
-        .unwrap()
-        .into_iter()
-        .collect();
-    assert_eq!(selected, ["migrate", "postgres", "redis"]);
-    assert_eq!(stack.services.len(), 5);
+fn the_example_resolves_with_the_test_profile_without_artifacts() {
+    let manifest = example();
+    let selected = manifest.profile_services(Some("test")).unwrap();
+    assert_eq!(
+        selected.iter().collect::<Vec<_>>(),
+        ["migrate", "postgres", "redis"]
+    );
+    let facts = example_facts(&manifest, false);
+    assert!(facts.artifacts.is_empty());
+    let stack = manifest.resolve(&facts, &selected).unwrap();
+    assert_eq!(
+        stack.services.keys().collect::<Vec<_>>(),
+        ["migrate", "postgres", "redis"]
+    );
     assert_eq!(stack.client_env["API_URL"], "http://127.0.0.1:20000");
+    assert_eq!(
+        stack.services["postgres"].env["API_URL"],
+        "http://127.0.0.1:20000"
+    );
 }

@@ -93,10 +93,16 @@ impl<'a> Checker<'a> {
         if let Some(compose) = &spec.compose {
             self.check_compose_files(&compose.file);
             if let Some(command) = &compose.command {
-                self.check_command("compose.command", command, Templates::Forbidden, None);
+                self.check_command(
+                    "compose.command",
+                    "compose.command",
+                    command,
+                    Templates::Forbidden,
+                    None,
+                );
             }
         }
-        for (name, value) in &spec.env {
+        for (name, value) in spec.env() {
             let path = format!("env.{name}");
             self.check_env_name(&path, name);
             let scope = Scope {
@@ -177,9 +183,11 @@ impl<'a> Checker<'a> {
     }
 
     fn forbid_templates(&mut self, path: &str, value: &str, field: &str) {
-        if let Ok(segments) = template::parse(value)
-            && template::has_references(&segments)
-        {
+        let has_template = match template::parse(value) {
+            Ok(segments) => template::has_references(&segments),
+            Err(_) => true,
+        };
+        if has_template {
             self.problem(
                 path,
                 format!(
@@ -189,7 +197,12 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn check_template(&mut self, path: &str, value: &str, scope: &Scope<'_>) -> Vec<Segment> {
+    fn check_template(
+        &mut self,
+        path: &str,
+        value: &str,
+        scope: &Scope<'_>,
+    ) -> Option<Vec<Segment>> {
         match template::parse(value) {
             Ok(segments) => {
                 for segment in &segments {
@@ -197,11 +210,11 @@ impl<'a> Checker<'a> {
                         self.check_reference(path, reference, scope);
                     }
                 }
-                segments
+                Some(segments)
             }
             Err(message) => {
                 self.problem(path, message);
-                Vec::new()
+                None
             }
         }
     }
@@ -288,7 +301,7 @@ impl<'a> Checker<'a> {
                 }
             }
             Reference::Env(name) => {
-                if self.spec.env.contains_key(name) {
+                if self.spec.env().contains_key(name) {
                     self.add_edge(scope, TemplateNode::Env(name.clone()));
                 } else {
                     self.problem(
@@ -318,23 +331,24 @@ impl<'a> Checker<'a> {
     fn check_command(
         &mut self,
         path: &str,
+        field: &str,
         command: &StringOrList,
         templates: Templates,
         scope: Option<&Scope<'_>>,
     ) {
-        let field = path.rsplit('.').next().unwrap_or(path).to_owned();
         let check_text = |checker: &mut Self, item_path: &str, text: &str| match (templates, scope)
         {
             (Templates::Allowed, Some(scope)) => checker.check_template(item_path, text, scope),
             _ => {
-                checker.forbid_templates(item_path, text, &field);
-                vec![Segment::Text(text.to_owned())]
+                checker.forbid_templates(item_path, text, field);
+                Some(vec![Segment::Text(text.to_owned())])
             }
         };
         match command {
             StringOrList::String(line) => {
-                let segments = check_text(self, path, line);
-                if let Err(message) = template::split_command_line(&segments) {
+                if let Some(segments) = check_text(self, path, line)
+                    && let Err(message) = template::split_command_line(&segments)
+                {
                     self.problem(path, format!("the command {message}"));
                 }
             }
@@ -362,7 +376,7 @@ impl<'a> Checker<'a> {
             service: Some(name),
             node: None,
         };
-        let kind = service.kind.unwrap_or(Kind::Service);
+        let kind = service.kind();
 
         match (&service.run, &service.compose) {
             (None, None) => {
@@ -378,6 +392,7 @@ impl<'a> Checker<'a> {
         if let Some(run) = &service.run {
             self.check_command(
                 &format!("{base}.run"),
+                "run",
                 run,
                 Templates::Allowed,
                 Some(&scope),
@@ -390,7 +405,13 @@ impl<'a> Checker<'a> {
             self.check_path(&format!("{base}.cwd"), cwd, "cwd");
         }
         if let Some(build) = &service.build {
-            self.check_command(&format!("{base}.build"), build, Templates::Forbidden, None);
+            self.check_command(
+                &format!("{base}.build"),
+                "build",
+                build,
+                Templates::Forbidden,
+                None,
+            );
         }
         if let Some(artifact) = &service.artifact {
             let path = format!("{base}.artifact");
@@ -402,6 +423,15 @@ impl<'a> Checker<'a> {
 
         self.check_service_ports(&base, service);
 
+        if let Some(timeout) = service.stop.as_ref().and_then(|stop| stop.timeout)
+            && timeout.0.is_zero()
+        {
+            self.problem(
+                format!("{base}.stop.timeout"),
+                "`timeout` must be longer than zero",
+            );
+        }
+
         if let Some(url) = &service.url {
             let url_scope = Scope {
                 service: Some(name),
@@ -409,7 +439,7 @@ impl<'a> Checker<'a> {
             };
             self.check_template(&format!("{base}.url"), url, &url_scope);
         }
-        self.check_env_map(&format!("{base}.env"), &service.env, &scope);
+        self.check_env_map(&format!("{base}.env"), service.env(), &scope);
 
         if let Some(after) = &service.after {
             self.check_after(&base, after);
@@ -435,7 +465,7 @@ impl<'a> Checker<'a> {
                             "a platform block can only replace `run` on a service that sets `run`",
                         );
                     }
-                    self.check_command(&run_path, run, Templates::Allowed, Some(&scope));
+                    self.check_command(&run_path, "run", run, Templates::Allowed, Some(&scope));
                 }
                 if let Some(cwd) = &block.cwd {
                     let cwd_path = format!("{path}.cwd");
@@ -444,7 +474,7 @@ impl<'a> Checker<'a> {
                     }
                     self.check_path(&cwd_path, cwd, "cwd");
                 }
-                self.check_env_map(&format!("{path}.env"), &block.env, &scope);
+                self.check_env_map(&format!("{path}.env"), block.env(), &scope);
             }
         }
     }
@@ -546,14 +576,14 @@ impl<'a> Checker<'a> {
                 self.problem(&path, format!("`after` names unknown service `{name}`"));
                 continue;
             };
-            let target_kind = target.kind.unwrap_or(Kind::Service);
+            let target_kind = target.kind();
             match (target_kind, condition) {
                 (Kind::Task, Some(condition @ (Condition::Healthy | Condition::Started))) => {
                     self.problem(
                         &path,
                         format!(
                             "`{name}` is a task, so it can only be waited on as `completed`, not `{}`",
-                            condition_name(condition)
+                            condition.name()
                         ),
                     );
                 }
@@ -605,27 +635,33 @@ impl<'a> Checker<'a> {
         if let Some(http) = &health.http {
             self.check_http(&path, name, service, http, scope);
         }
-        if let Some(tcp) = &health.tcp {
+        if let Some(TcpSpec::Template(text)) = &health.tcp {
             let tcp_path = format!("{path}.tcp");
-            if let TcpSpec::Template(text) = tcp {
-                let segments = self.check_template(&tcp_path, text, scope);
-                if !template::has_references(&segments) && !is_port_number(text) {
-                    self.problem(
-                        &tcp_path,
-                        format!(
-                            "`{text}` is not a port: use a number from 1 to 65535, or a template such as \"{{{{ self.port }}}}\""
-                        ),
-                    );
-                }
+            if let Some(segments) = self.check_template(&tcp_path, text, scope)
+                && !template::has_references(&segments)
+                && !is_port_number(text)
+            {
+                self.problem(
+                    &tcp_path,
+                    format!(
+                        "`{text}` is not a port: use a number from 1 to 65535, or a template such as \"{{{{ self.port }}}}\""
+                    ),
+                );
             }
         }
         if let Some(cmd) = &health.cmd {
-            self.check_command(&format!("{path}.cmd"), cmd, Templates::Allowed, Some(scope));
+            self.check_command(
+                &format!("{path}.cmd"),
+                "health.cmd",
+                cmd,
+                Templates::Allowed,
+                Some(scope),
+            );
         }
         if let Some(pattern) = &health.log {
             let log_path = format!("{path}.log");
-            let segments = self.check_template(&log_path, pattern, scope);
-            if !template::has_references(&segments)
+            if let Some(segments) = self.check_template(&log_path, pattern, scope)
+                && !template::has_references(&segments)
                 && let Err(error) = regex::Regex::new(&render_text(&segments))
             {
                 self.problem(&log_path, format!("invalid regular expression: {error}"));
@@ -679,11 +715,13 @@ impl<'a> Checker<'a> {
                         && method
                             .chars()
                             .all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c));
-                    if !template::has_references(&segments) && !valid_token {
+                    if segments.is_some_and(|segments| !template::has_references(&segments))
+                        && !valid_token
+                    {
                         self.problem(&at, format!("`{method}` is not an HTTP method"));
                     }
                 }
-                for (header, value) in &request.headers {
+                for (header, value) in request.headers() {
                     let at = format!("{http_path}.headers.{header}");
                     if header.is_empty()
                         || !header
@@ -713,14 +751,17 @@ impl<'a> Checker<'a> {
         let mut owners: BTreeMap<u16, (String, String)> = BTreeMap::new();
         let mut count = 0;
         for (service_name, service) in &self.spec.services {
-            for (port_name, number) in declared_ports(service) {
+            let shorthand = service
+                .port
+                .map(|port| ("port".to_owned(), template::MAIN_PORT.to_owned(), port.0));
+            let named =
+                service.ports.iter().flatten().map(|(port_name, port)| {
+                    (format!("ports.{port_name}"), port_name.clone(), port.0)
+                });
+            for (field, port_name, number) in shorthand.into_iter().chain(named) {
                 count += 1;
                 if let Some((owner_service, owner_port)) = owners.get(&number) {
-                    let path = if service.port.is_some() {
-                        format!("services.{service_name}.port")
-                    } else {
-                        format!("services.{service_name}.ports.{port_name}")
-                    };
+                    let path = format!("services.{service_name}.{field}");
                     let message = format!(
                         "port {number} is also the default for `{owner_service}` port `{owner_port}`: two ports can't share a default"
                     );
@@ -778,7 +819,7 @@ impl<'a> Checker<'a> {
     }
 
     fn check_profiles(&mut self) {
-        for (profile, services) in &self.spec.profiles {
+        for (profile, services) in self.spec.profiles() {
             let path = format!("profiles.{profile}");
             self.check_name(&path, profile, "a profile name");
             for (position, service) in services.iter().enumerate() {
@@ -790,14 +831,6 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-    }
-}
-
-fn condition_name(condition: Condition) -> &'static str {
-    match condition {
-        Condition::Started => "started",
-        Condition::Healthy => "healthy",
-        Condition::Completed => "completed",
     }
 }
 

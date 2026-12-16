@@ -259,7 +259,7 @@ Every command that prints information takes `--json`. Progress messages go to st
 
 Serialization uses **arri** (`#[derive(Arri)]`) instead of serde and schemars:
 - JSON (`registry.json`, `processes.json`, the resolved stack, the supervisor's socket protocol, every `--json` output) is arri's JSON format. Types reading stako's own files are `#[arri(strict)]`.
-- `stako.yaml` is parsed with saphyr into a YAML tree that keeps line numbers, and decoded through an arri `Decoder` over that tree, so a decode error's field path maps back to a line. Shorthand forms (`port`/`ports`, `after` as list or map, `http` as path or object, commands as string or list) are hand-written `Decode` impls. Unknown keys are collected by a separate pass, so every one is reported at once.
+- `stako.yaml` is parsed with saphyr (0.4) into a YAML tree that keeps line numbers, and decoded through an arri `Decoder` over that tree, so a decode error's field path maps back to a line. Shorthand forms (`port`/`ports`, `after` as list or map, `http` as path or object, commands as string or list) are hand-written `Decode` impls. Unknown keys are collected by a separate pass, so every one is reported at once.
 - `config.toml` is parsed with a TOML library and decoded from the resulting `arri::Value`.
 - Types arri doesn't implement (`PathBuf`, `Duration`) are stored as strings or newtypes with their own impls.
 
@@ -373,6 +373,7 @@ Candidates, ordered by how much they'll matter once v0.1 is in use. We'll reorde
 | 2026-12-16 | Rust | Contributors already know it; single binary for both platforms. |
 | 2026-12-16 | arri instead of serde and schemars | The project is also a first user of arri. |
 | 2026-12-16 | JSON Schema and `stako schema` wait until after v0.1 | Error messages from `stako validate` are what agents use; editor support can follow. |
+| 2026-12-16 | `stako.yaml` is read with saphyr 0.4 under the YAML 1.2 core schema, and text fields keep a scalar's text as written | `run: yes` and `MODE: 0755` mean what they say; saphyr keeps line numbers for every node. |
 | 2026-12-16 | stako runs its own supervisor instead of wrapping another process manager | Knowing exactly which processes belong to a stack is what makes status, cleanup and pinning reliable. |
 | 2026-12-16 | Stacks get different ports on the host, not separate network namespaces | Network namespaces don't exist on macOS, and both platforms must behave the same. |
 | 2026-12-16 | Ports are leased from a machine-wide pool, not derived from a hash | Hashing collides; leasing never does. |
