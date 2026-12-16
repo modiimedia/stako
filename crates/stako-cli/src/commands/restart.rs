@@ -10,15 +10,14 @@ use crate::build::{
 };
 use crate::cli::RestartArgs;
 use crate::commands::stack::{Action, connect, report};
-use crate::context::Ctx;
+use crate::context::{Ctx, STATUS_TIMEOUT};
 use crate::error::{CliError, Exit, Result};
 
 pub fn restart(ctx: &Ctx, entry: &StackEntry, args: RestartArgs) -> Result<Exit> {
     ctx.check_owner(entry, args.force)?;
     ctx.touch(entry);
-    let mut client = connect(ctx, entry)?;
     if args.no_rebuild {
-        let result = client.restart(&args.services);
+        let result = connect(ctx, entry)?.restart(&args.services);
         return report(
             ctx,
             entry,
@@ -29,6 +28,10 @@ pub fn restart(ctx: &Ctx, entry: &StackEntry, args: RestartArgs) -> Result<Exit>
         );
     }
     let _lock = lock_artifacts(&ctx.paths, &entry.id)?;
+    let mut client = connect(ctx, entry)?;
+    client.set_timeout(Some(STATUS_TIMEOUT))?;
+    client.status()?;
+    client.set_timeout(None)?;
     let file = StackFile::read(&ctx.paths, &entry.id)?;
     if let Some(unknown) = args
         .services
@@ -49,7 +52,12 @@ pub fn restart(ctx: &Ctx, entry: &StackEntry, args: RestartArgs) -> Result<Exit>
             "{error}\nNothing was restarted: the running services are unchanged."
         ))
     })?;
-    let pinned = pin_artifacts(&ctx.paths, &entry.id, &artifact_sources(&builds, &named))?;
+    let pinned = pin_artifacts(
+        &ctx.paths,
+        &entry.id,
+        Path::new(&entry.source_dir),
+        &artifact_sources(&builds),
+    )?;
     let updates = match updated_services(ctx, entry, &manifest, &file, &pinned) {
         Ok(updates) => updates,
         Err(error) => {
@@ -58,9 +66,20 @@ pub fn restart(ctx: &Ctx, entry: &StackEntry, args: RestartArgs) -> Result<Exit>
         }
     };
     let result = client.restart_with(&args.services, updates);
-    if matches!(result, Ok(_) | Err(ClientError::Rejected(_))) {
-        let current = current_artifacts(ctx, entry, pinned.keys());
-        clean_old_copies(&ctx.paths, &entry.id, &current);
+    match &result {
+        Ok(_) => {
+            let current = current_artifacts(ctx, entry, pinned.keys());
+            clean_old_copies(&ctx.paths, &entry.id, &current);
+        }
+        Err(ClientError::Rejected(_) | ClientError::VersionMismatch { .. }) => {
+            let current = current_artifacts(ctx, entry, pinned.keys());
+            let unused: BTreeMap<String, PathBuf> = pinned
+                .into_iter()
+                .filter(|(service, path)| current.get(service) != Some(path))
+                .collect();
+            discard_copies(&unused);
+        }
+        Err(_) => {}
     }
     report(
         ctx,

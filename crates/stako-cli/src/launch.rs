@@ -58,7 +58,7 @@ pub fn prepare(paths: &Paths, options: &LaunchOptions) -> Result<Prepared> {
     }
     let builds = build::builds_for(&manifest, &selected);
     build::run_builds(&builds)?;
-    let artifacts = build::artifact_sources(&builds, &selected);
+    let artifacts = build::artifact_sources(&builds);
     Ok(Prepared {
         manifest,
         selected,
@@ -176,8 +176,8 @@ fn write_stack(
 ) -> Result<ResolvedStack> {
     let _ = stako_state::record_activity(paths, &entry.id);
     let dir = paths.stack_dir(&entry.id)?;
-    std::fs::copy(manifest.path(), dir.join(MANIFEST_FILE))?;
-    let pinned = build::pin_artifacts(paths, &entry.id, artifacts)?;
+    std::fs::write(dir.join(MANIFEST_FILE), manifest.source())?;
+    let pinned = build::pin_artifacts(paths, &entry.id, manifest.dir(), artifacts)?;
     let facts = StackFacts {
         name: entry.name.clone(),
         id: entry.id.clone(),

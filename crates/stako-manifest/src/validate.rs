@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use crate::error::Problem;
 use crate::graph::find_cycles;
@@ -21,9 +22,10 @@ pub(crate) const BUILT_IN_VARIABLES: &[&str] = &[
     "COMPOSE_FILE",
 ];
 
-pub(crate) fn validate(spec: &ManifestSpec) -> Vec<Problem> {
+pub(crate) fn validate(spec: &ManifestSpec, manifest_dir: &Path) -> Vec<Problem> {
     let mut checker = Checker {
         spec,
+        manifest_dir,
         problems: Vec::new(),
         template_edges: BTreeMap::new(),
     };
@@ -33,6 +35,7 @@ pub(crate) fn validate(spec: &ManifestSpec) -> Vec<Problem> {
 
 struct Checker<'a> {
     spec: &'a ManifestSpec,
+    manifest_dir: &'a Path,
     problems: Vec<Problem>,
     template_edges: BTreeMap<TemplateNode, BTreeSet<TemplateNode>>,
 }
@@ -418,7 +421,14 @@ impl<'a> Checker<'a> {
         if let Some(artifact) = &service.artifact {
             let path = format!("{base}.artifact");
             self.check_path(&path, artifact, "artifact");
-            if !artifact.trim().is_empty() && contains_manifest_dir(artifact) {
+            if Path::new(artifact).is_absolute() {
+                self.problem(
+                    &path,
+                    "`artifact` must be relative to the manifest's directory, so the manifest works in every checkout",
+                );
+            } else if !artifact.trim().is_empty()
+                && contains_manifest_dir(self.manifest_dir, artifact)
+            {
                 self.problem(
                     &path,
                     "`artifact` names the manifest's directory or one that contains it; name the file or directory the build produces",
@@ -882,15 +892,10 @@ pub(crate) fn after_targets(service: &ServiceSpec) -> Vec<String> {
     }
 }
 
-fn contains_manifest_dir(artifact: &str) -> bool {
-    use std::path::Component;
-    let mut descends = 0usize;
-    for component in std::path::Path::new(artifact).components() {
-        match component {
-            Component::Normal(_) => descends += 1,
-            Component::ParentDir => descends = descends.saturating_sub(1),
-            Component::RootDir | Component::Prefix(_) | Component::CurDir => {}
-        }
-    }
-    descends == 0
+fn contains_manifest_dir(manifest_dir: &Path, artifact: &str) -> bool {
+    let canonical_dir = std::fs::canonicalize(manifest_dir).ok();
+    [Some(manifest_dir.to_path_buf()), canonical_dir]
+        .into_iter()
+        .flatten()
+        .any(|dir| dir.starts_with(crate::load::relative_to(&dir, artifact)))
 }

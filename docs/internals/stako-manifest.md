@@ -11,7 +11,8 @@ The schema it implements is [`docs/manifest.md`](../manifest.md).
 | `Manifest::find(start) -> Result<PathBuf, LoadError>` | Looks for `stako.yaml` in `start` and each parent directory. |
 | `Manifest::discover(start) -> Result<Manifest, LoadError>` | `find`, then `load`. What most commands call. |
 | `Manifest::load(path) -> Result<Manifest, LoadError>` | Reads, parses and validates one file. Use it for a stack's manifest snapshot too. |
-| `Manifest::parse(source, path) -> Result<Manifest, LoadError>` | The same from a string; `path` is only used in errors and for `dir()`. `restart` parses a stack's snapshot with the original manifest path, so `builds()` runs in, and resolves artifacts against, the source directory. |
+| `Manifest::parse(source, path) -> Result<Manifest, LoadError>` | The same from a string; `path` is only used in errors and for `dir()`. `restart` parses a stack's snapshot with the original manifest path, so `builds()` runs in, and resolves artifacts against, the source directory. Validation checks `artifact` against `path`'s directory, both as given and with symbolic links resolved. |
+| `source() -> &str` | The text that was parsed and validated. `up` writes the stack's snapshot from it. |
 | `MANIFEST_FILE` | `"stako.yaml"`. |
 | `LoadError` | `NotFound { start }`, `Read { path, source }`, or `Invalid { file, problems }`. Its `Display` prints one line per problem as `file:line: field.path: reason`. |
 | `Problem { path, line, message }` | One validation problem. `path` is a field path such as `services.api.after[0]`; `line: Option<u32>` is 1-based. Derives `arri::Arri`, for `stako validate --json`. |

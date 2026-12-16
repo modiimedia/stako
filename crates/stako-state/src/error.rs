@@ -65,6 +65,16 @@ pub enum Error {
         path.display()
     )]
     ArtifactNotCopyable { service: String, path: PathBuf },
+    #[error(
+        "service `{service}`'s artifact {} contains {}, so copying it would copy stako's own state; point `artifact` at the directory the build produces",
+        path.display(),
+        state.display()
+    )]
+    ArtifactContainsState {
+        service: String,
+        path: PathBuf,
+        state: PathBuf,
+    },
     #[error("file descriptor {fd} is not the supervisor.lock of stack {id}")]
     NotSupervisorLock { fd: i32, id: String },
 }

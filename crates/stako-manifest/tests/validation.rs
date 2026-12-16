@@ -570,7 +570,15 @@ fn artifact_needs_build() {
 
 #[test]
 fn artifact_cannot_be_the_manifest_directory_or_contain_it() {
-    for artifact in [".", "..", "./", "../x/..", "sub/../..", "/"] {
+    for artifact in [
+        ".",
+        "..",
+        "./",
+        "../x/..",
+        "sub/../..",
+        "../project",
+        "../../work",
+    ] {
         assert_problem(
             &manifest_with(&format!(
                 "  a:\n    run: x\n    build: make\n    artifact: \"{artifact}\"\n"
@@ -579,10 +587,28 @@ fn artifact_cannot_be_the_manifest_directory_or_contain_it() {
             "the manifest's directory or one that contains it",
         );
     }
-    for artifact in ["dist", "../sibling", "../../target/debug/api", "/opt/site"] {
+    for artifact in [
+        "dist",
+        "../sibling",
+        "../../target/debug/api",
+        "../project-two",
+    ] {
         valid(&manifest_with(&format!(
             "  a:\n    run: x\n    build: make\n    artifact: \"{artifact}\"\n"
         )));
+    }
+}
+
+#[test]
+fn artifact_must_be_relative() {
+    for artifact in ["/", "/work", "/work/project", "/opt/site"] {
+        assert_problem(
+            &manifest_with(&format!(
+                "  a:\n    run: x\n    build: make\n    artifact: \"{artifact}\"\n"
+            )),
+            "services.a.artifact",
+            "must be relative to the manifest's directory",
+        );
     }
 }
 

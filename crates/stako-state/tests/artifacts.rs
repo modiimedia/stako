@@ -106,6 +106,11 @@ fn copy_on_write_is_used_where_the_file_system_supports_it() {
     assert_eq!(mode(&pinned.path), 0o751);
     let supported = file_system_clones(dir.path());
     eprintln!("copy-on-write supported here: {supported}");
+    #[cfg(target_os = "macos")]
+    assert!(
+        supported,
+        "the temporary directory on macOS should be on APFS, which supports clonefile"
+    );
     let expected = if supported {
         CopyMethod::Cloned
     } else {
@@ -224,4 +229,157 @@ fn the_artifacts_lock_needs_the_stack_directory() {
         lock_artifacts(&paths, "nostack1"),
         Err(Error::StackNotFound(_))
     ));
+}
+
+#[test]
+fn the_artifacts_lock_excludes_other_holders() {
+    let (_dir, paths) = setup();
+    let lock = lock_artifacts(&paths, ID).unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let waiter_paths = paths.clone();
+    let waiter = std::thread::spawn(move || {
+        let lock = lock_artifacts(&waiter_paths, ID).unwrap();
+        sender.send(()).unwrap();
+        drop(lock);
+    });
+    assert!(
+        receiver
+            .recv_timeout(std::time::Duration::from_millis(300))
+            .is_err(),
+        "a second holder got the lock"
+    );
+    drop(lock);
+    receiver
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the waiter gets the lock once it is released");
+    waiter.join().unwrap();
+}
+
+#[test]
+fn a_lock_on_a_removed_stack_directory_is_refused() {
+    let (_dir, paths) = setup();
+    let lock = lock_artifacts(&paths, ID).unwrap();
+    let waiter_paths = paths.clone();
+    let waiter = std::thread::spawn(move || lock_artifacts(&waiter_paths, ID));
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    fs::remove_dir_all(paths.stack_dir(ID).unwrap()).unwrap();
+    drop(lock);
+    assert!(matches!(
+        waiter.join().unwrap(),
+        Err(Error::StackNotFound(_))
+    ));
+}
+
+#[test]
+fn setuid_and_setgid_bits_are_dropped() {
+    let (dir, paths) = setup();
+    let source = dir.path().join("tool");
+    fs::write(&source, "x").unwrap();
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o6755)).unwrap();
+    let pinned = pin_artifact_with(&paths, ID, "tool", &source, CloneMode::Never).unwrap();
+    assert_eq!(mode(&pinned.path), 0o755);
+    let cloned = pin_artifact(&paths, ID, "tool", &source).unwrap();
+    assert_eq!(mode(&cloned.path), 0o755);
+}
+
+#[test]
+fn a_symbolic_link_artifact_copies_what_it_points_to() {
+    let (dir, paths) = setup();
+    let file = dir.path().join("real-app");
+    write_executable(&file, "app");
+    let tree = dir.path().join("real-site");
+    fs::create_dir(&tree).unwrap();
+    fs::write(tree.join("index.html"), "hi").unwrap();
+    std::os::unix::fs::symlink(&file, dir.path().join("app")).unwrap();
+    std::os::unix::fs::symlink(&tree, dir.path().join("site")).unwrap();
+
+    let app = pin_artifact(&paths, ID, "app", &dir.path().join("app")).unwrap();
+    assert!(fs::symlink_metadata(&app.path).unwrap().is_file());
+    assert_eq!(fs::read_to_string(&app.path).unwrap(), "app");
+    assert_eq!(mode(&app.path), 0o751);
+    let site = pin_artifact(&paths, ID, "site", &dir.path().join("site")).unwrap();
+    assert!(fs::symlink_metadata(&site.path).unwrap().is_dir());
+    assert_eq!(
+        fs::read_to_string(site.path.join("index.html")).unwrap(),
+        "hi"
+    );
+}
+
+#[test]
+fn a_failed_directory_copy_leaves_nothing_and_is_not_retried() {
+    let (dir, paths) = setup();
+    let source = dir.path().join("site");
+    fs::create_dir_all(source.join("a/b")).unwrap();
+    fs::write(source.join("a/b/file"), "x").unwrap();
+    fs::set_permissions(source.join("a"), fs::Permissions::from_mode(0o555)).unwrap();
+    let fifo = std::ffi::CString::new(
+        source
+            .join("a/b/pipe")
+            .as_os_str()
+            .to_str()
+            .unwrap()
+            .as_bytes(),
+    )
+    .unwrap();
+    fs::set_permissions(source.join("a/b"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+
+    let error = pin_artifact(&paths, ID, "site", &source).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("neither a file, a directory nor a symbolic link"),
+        "{error}"
+    );
+    assert!(artifact_copies(&paths, ID, "site").unwrap().is_empty());
+    fs::set_permissions(source.join("a"), fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn a_tree_that_contains_the_state_root_is_refused() {
+    let (dir, paths) = setup();
+    let error = pin_artifact(&paths, ID, "everything", dir.path()).unwrap_err();
+    assert!(
+        matches!(error, Error::ArtifactContainsState { .. }),
+        "{error}"
+    );
+    assert!(
+        artifact_copies(&paths, ID, "everything")
+            .unwrap()
+            .is_empty()
+    );
+    std::os::unix::fs::symlink(paths.root(), dir.path().join("link-to-state")).unwrap();
+    assert!(matches!(
+        pin_artifact(&paths, ID, "state", &dir.path().join("link-to-state")).unwrap_err(),
+        Error::ArtifactContainsState { .. }
+    ));
+}
+
+#[test]
+fn deep_trees_are_copied_without_a_descriptor_per_level() {
+    let (dir, paths) = setup();
+    let source = dir.path().join("deep");
+    let mut leaf = source.clone();
+    for _ in 0..300 {
+        leaf.push("d");
+    }
+    fs::create_dir_all(&leaf).unwrap();
+    fs::write(leaf.join("bottom"), "deep").unwrap();
+    let pinned = pin_artifact(&paths, ID, "deep", &source).unwrap();
+    let mut copied = pinned.path.clone();
+    for _ in 0..300 {
+        copied.push("d");
+    }
+    assert_eq!(fs::read_to_string(copied.join("bottom")).unwrap(), "deep");
+}
+
+#[test]
+fn a_directory_without_files_is_never_reported_as_cloned() {
+    let (dir, paths) = setup();
+    let source = dir.path().join("empty");
+    fs::create_dir_all(source.join("sub")).unwrap();
+    for mode in [CloneMode::Never, CloneMode::Auto] {
+        let pinned = pin_artifact_with(&paths, ID, "empty", &source, mode).unwrap();
+        assert_eq!(pinned.method, CopyMethod::Copied);
+    }
 }

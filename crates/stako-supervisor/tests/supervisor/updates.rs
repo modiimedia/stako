@@ -115,7 +115,109 @@ fn an_invalid_update_changes_nothing() {
         .unwrap_err();
     assert_eq!(error.kind(), Some(ErrorKind::UnknownService));
 
+    let api = current(&stack, "api");
+    let mut cases: Vec<(&str, ResolvedService)> = Vec::new();
+    let mut changed = api.clone();
+    changed.kind = stako_manifest::Kind::Task;
+    cases.push(("kind", changed));
+    let mut changed = api.clone();
+    changed.url = Some("http://127.0.0.1:1".to_owned());
+    cases.push(("url", changed));
+    let mut changed = api.clone();
+    changed
+        .after
+        .insert("other".to_owned(), stako_manifest::Condition::Started);
+    cases.push(("after", changed));
+    let mut changed = api.clone();
+    changed.driver = Driver::Compose {
+        service: "api".to_owned(),
+    };
+    cases.push(("driver", changed));
+    let mut changed = api.clone();
+    changed.driver = Driver::Run {
+        argv: Vec::new(),
+        cwd: "/".to_owned(),
+    };
+    cases.push(("command is empty", changed));
+    let mut changed = api.clone();
+    changed.driver = Driver::Run {
+        argv: vec!["sleep".to_owned(), "1".to_owned()],
+        cwd: "relative".to_owned(),
+    };
+    cases.push(("working directory", changed));
+    let mut changed = api.clone();
+    changed.stop.timeout_ms = 0;
+    cases.push(("stop timeout", changed));
+    let mut changed = api.clone();
+    changed.env.insert("1BAD".to_owned(), "x".to_owned());
+    cases.push(("variable name", changed));
+    let mut changed = api.clone();
+    if let Some(health) = &mut changed.health {
+        health.interval_ms = 0;
+    }
+    cases.push(("interval", changed));
+    let mut changed = api.clone();
+    if let Some(health) = &mut changed.health {
+        health.check = stako_manifest::Check::Log {
+            pattern: "(".to_owned(),
+        };
+    }
+    cases.push(("regular expression", changed));
+    let mut changed = api.clone();
+    if let Some(health) = &mut changed.health {
+        health.check = stako_manifest::Check::Tcp { port: 0 };
+    }
+    cases.push(("port is 0", changed));
+    let mut changed = api.clone();
+    changed.artifact = Some("relative/api.2".to_owned());
+    cases.push(("absolute path", changed));
+    for (fragment, update) in cases {
+        let error = stack
+            .client()
+            .restart_with(
+                &["api".to_owned()],
+                BTreeMap::from([("api".to_owned(), update)]),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), Some(ErrorKind::BadRequest), "{fragment}");
+        assert!(error.to_string().contains(fragment), "{fragment}: {error}");
+    }
+
     assert_eq!(StackFile::read(&stack.paths, &stack.id).unwrap(), before);
     assert_eq!(stack.service("api").pid, pid);
     assert_eq!(runs(&fixture), ["v1"]);
+}
+
+#[test]
+fn the_old_process_is_stopped_before_the_update_is_saved() {
+    let fixture = Fixture::new();
+    let mut stack = fixture.launch(
+        r#"
+version: 1
+name: ordering
+services:
+  api:
+    run: [sh, -c, "trap 'cat resolved-path > seen-at-stop; exit 0' TERM; echo up; while true; do sleep 0.05; done"]
+    health: { log: up, interval: 100ms }
+"#,
+    );
+    stack.ready();
+    let resolved = StackFile::path(&stack.paths, &stack.id).unwrap();
+    std::os::unix::fs::symlink(&resolved, fixture.file("resolved-path")).unwrap();
+    let mut updated = current(&stack, "api");
+    updated.artifact = Some("/pinned/api.2".to_owned());
+    stack
+        .client()
+        .restart_with(
+            &["api".to_owned()],
+            BTreeMap::from([("api".to_owned(), updated)]),
+        )
+        .unwrap();
+    let seen = fixture.read("seen-at-stop");
+    assert!(!seen.is_empty());
+    assert!(!seen.contains("/pinned/api.2"), "{seen}");
+    assert_eq!(
+        current(&stack, "api").artifact.as_deref(),
+        Some("/pinned/api.2")
+    );
 }

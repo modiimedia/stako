@@ -77,7 +77,7 @@ fn same_file(a: &Metadata, b: &Metadata) -> bool {
     a.dev() == b.dev() && a.ino() == b.ino()
 }
 
-fn still_at_path(file: &File, path: &Path) -> Result<bool> {
+pub(crate) fn still_at_path(file: &File, path: &Path) -> Result<bool> {
     let open = file
         .metadata()
         .map_err(|error| Error::io("inspecting", path, error))?;

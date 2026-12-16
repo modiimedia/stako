@@ -41,7 +41,7 @@ if [ -f broken ]; then
 fi
 version=$(cat version)
 mkdir -p ../target
-printf '#!/bin/sh\necho "running %s"\nexec sleep 300\n' "$version" > ../target/app
+printf '#!/bin/sh\necho "running %s from $0"\nexec sleep 300\n' "$version" > ../target/app
 chmod 755 ../target/app
 echo "built $version"
 "#;
@@ -299,7 +299,13 @@ fn services_sharing_a_build_run_it_once_and_get_their_own_copies() {
     assert!(logs(&fixture, "twins", "twin").contains("running v2"));
 
     fs::write(source.join("version"), "v3").unwrap();
-    fixture.stako(&["twins", "restart", "twin"]).ok();
+    let only_twin = fixture.stako(&["twins", "restart", "twin"]);
+    only_twin.ok();
+    assert!(
+        only_twin.stderr.contains("Building twin: sh build.sh"),
+        "{}",
+        only_twin.stderr
+    );
     assert_eq!(builds_run(&source), 3);
     assert_eq!(
         copies(&fixture, &up.id),
@@ -395,4 +401,113 @@ services:
         .map(|entries| entries.count())
         .unwrap_or(0);
     assert_eq!(stacks, 0);
+}
+
+fn running_from(fixture: &Fixture, stack: &str) -> Option<PathBuf> {
+    logs(fixture, stack, "app").lines().rev().find_map(|line| {
+        line.split_once(" from ")
+            .map(|(_, path)| PathBuf::from(path.trim()))
+    })
+}
+
+fn started_from(fixture: &Fixture, stack: &str, pid: u32) -> Option<PathBuf> {
+    let marker = format!("[stako] started process {pid}: ");
+    logs(fixture, stack, "app").lines().rev().find_map(|line| {
+        line.split_once(&marker)
+            .map(|(_, path)| PathBuf::from(path.trim()))
+    })
+}
+
+#[test]
+fn concurrent_restarts_never_delete_a_running_copy() {
+    let fixture = Fixture::new(MANIFEST);
+    let source = fixture.work.clone();
+    prepare_source(&source, MANIFEST, "v1");
+    let up = fixture.up(&["--name", "busy"]);
+    let restarts: Vec<_> = (0..4)
+        .map(|_| fixture.spawn(fixture.command(&["busy", "restart", "app"])))
+        .collect();
+    let mut checks = 0;
+    let mut running = true;
+    while running {
+        let info: StackInfo = fixture.stako(&["busy", "status", "--json"]).json();
+        let app = info
+            .services
+            .iter()
+            .find(|service| service.name == "app")
+            .unwrap();
+        if let Some(pid) = app.pid
+            && let Some(path) = started_from(&fixture, "busy", pid)
+            && !path.exists()
+        {
+            assert!(
+                !crate::support::process_exists(pid as i32),
+                "process {pid} still runs {}, but the copy is gone",
+                path.display()
+            );
+        }
+        checks += 1;
+        running = restarts
+            .iter()
+            .any(|restart| stako_state::process_info(restart.pid()).is_ok_and(|info| !info.zombie));
+    }
+    for restart in restarts {
+        restart.wait_with_timeout(Duration::from_secs(60)).ok();
+    }
+    assert!(checks > 0);
+    let current = artifact(&fixture, &up.id, "app");
+    assert_eq!(running_from(&fixture, "busy"), Some(current.clone()));
+    assert!(current.exists());
+    assert_eq!(copies(&fixture, &up.id), ["app.4", "app.5"]);
+    assert_eq!(builds_run(&source), 5);
+    fixture.stako(&["busy", "down"]).ok();
+}
+
+#[test]
+fn the_snapshot_is_the_manifest_that_was_validated() {
+    let manifest = MANIFEST.replace(
+        "[sh, build.sh]",
+        "[sh, -c, \"sh build.sh && echo 'broken: [' >> stako.yaml\"]",
+    );
+    let fixture = Fixture::new(&manifest);
+    let source = fixture.work.clone();
+    prepare_source(&source, &manifest, "v1");
+    let up = fixture.up(&["--name", "edited"]);
+    let snapshot =
+        fs::read_to_string(fixture.paths.stack_dir(&up.id).unwrap().join("stako.yaml")).unwrap();
+    assert_eq!(snapshot, manifest);
+    assert!(
+        fs::read_to_string(source.join("stako.yaml"))
+            .unwrap()
+            .contains("broken: [")
+    );
+    fixture.stako(&["edited", "down"]).ok();
+}
+
+#[test]
+fn a_restart_whose_source_directory_is_gone_says_so() {
+    let fixture = Fixture::new(MANIFEST);
+    let source = fixture.work.parent().unwrap().join("gone");
+    prepare_source(&source, MANIFEST, "v1");
+    fixture
+        .output(fixture.command_in(&source, &["up", "--name", "orphan"]))
+        .ok();
+    fs::remove_dir_all(&source).unwrap();
+    let failed = fixture.stako(&["orphan", "restart", "app"]);
+    assert_eq!(failed.code(), 1, "{failed:#?}");
+    assert!(
+        failed.stderr.contains("does not exist") && failed.stderr.contains("gone"),
+        "{}",
+        failed.stderr
+    );
+    assert!(
+        !failed.stderr.contains("`sh` was not found"),
+        "{}",
+        failed.stderr
+    );
+    assert_eq!(
+        service(&fixture, "orphan", "app").state,
+        ServiceState::Running
+    );
+    fixture.stako(&["orphan", "down"]).ok();
 }

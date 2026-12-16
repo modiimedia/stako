@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::os::fd::AsFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use stako_manifest::{Build, Manifest};
-use stako_state::{Paths, pin_artifact, remove_old_copies};
+use stako_state::{Paths, pin_artifact, remove_artifact_copy, remove_old_copies};
 
 use crate::environment::without_outside_stack;
 use crate::error::{CliError, Result};
@@ -14,23 +14,19 @@ pub fn builds_for(manifest: &Manifest, services: &BTreeSet<String>) -> Vec<Build
     manifest
         .builds()
         .into_iter()
-        .filter(|build| {
+        .filter_map(|mut build| {
             build
                 .targets
-                .iter()
-                .any(|target| services.contains(&target.service))
+                .retain(|target| services.contains(&target.service));
+            (!build.targets.is_empty()).then_some(build)
         })
         .collect()
 }
 
-pub fn artifact_sources(
-    builds: &[Build],
-    services: &BTreeSet<String>,
-) -> BTreeMap<String, PathBuf> {
+pub fn artifact_sources(builds: &[Build]) -> BTreeMap<String, PathBuf> {
     builds
         .iter()
         .flat_map(|build| &build.targets)
-        .filter(|target| services.contains(&target.service))
         .filter_map(|target| Some((target.service.clone(), target.artifact.clone()?)))
         .collect()
 }
@@ -67,7 +63,12 @@ fn run_build(build: &Build) -> Result<()> {
         .stderr(Stdio::inherit());
     without_outside_stack(&mut command);
     let status = command.status().map_err(|error| {
-        let reason = if error.kind() == io::ErrorKind::NotFound {
+        let reason = if error.kind() == io::ErrorKind::NotFound && !build.cwd.is_dir() {
+            format!(
+                "its directory {} does not exist; was the stack's source directory moved or deleted?",
+                build.cwd.display()
+            )
+        } else if error.kind() == io::ErrorKind::NotFound {
             format!("`{}` was not found", build.argv[0])
         } else {
             error.to_string()
@@ -97,30 +98,42 @@ fn run_build(build: &Build) -> Result<()> {
 pub fn pin_artifacts(
     paths: &Paths,
     id: &str,
+    manifest_dir: &Path,
     sources: &BTreeMap<String, PathBuf>,
 ) -> Result<BTreeMap<String, PathBuf>> {
     let mut pinned = BTreeMap::new();
     for (service, source) in sources {
-        match pin_artifact(paths, id, service, source) {
+        let copied = check_outside_manifest_dir(service, source, manifest_dir)
+            .and_then(|()| pin_artifact(paths, id, service, source).map_err(CliError::from));
+        match copied {
             Ok(copy) => {
                 pinned.insert(service.clone(), copy.path);
             }
             Err(error) => {
                 discard_copies(&pinned);
-                return Err(error.into());
+                return Err(error);
             }
         }
     }
     Ok(pinned)
 }
 
+fn check_outside_manifest_dir(service: &str, source: &Path, manifest_dir: &Path) -> Result<()> {
+    let (Ok(source), Ok(dir)) = (source.canonicalize(), manifest_dir.canonicalize()) else {
+        return Ok(());
+    };
+    if dir.starts_with(&source) {
+        return Err(CliError::failed(format!(
+            "service `{service}`'s artifact {} is the manifest's directory or contains it; name the file or directory the build produces",
+            source.display()
+        )));
+    }
+    Ok(())
+}
+
 pub fn discard_copies(copies: &BTreeMap<String, PathBuf>) {
     for path in copies.values() {
-        let _ = match std::fs::symlink_metadata(path) {
-            Ok(metadata) if metadata.is_dir() => std::fs::remove_dir_all(path),
-            Ok(_) => std::fs::remove_file(path),
-            Err(error) => Err(error),
-        };
+        let _ = remove_artifact_copy(path);
     }
 }
 

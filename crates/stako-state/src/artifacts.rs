@@ -4,9 +4,12 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
+use crate::fsutil;
 use crate::paths::Paths;
+use crate::stack::still_at_path;
 
 const OWNER_ALL: u32 = 0o700;
+const KEPT_MODE_BITS: u32 = 0o777;
 const MAX_NUMBER_ATTEMPTS: u32 = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -20,16 +23,6 @@ pub enum CloneMode {
 pub enum CopyMethod {
     Cloned,
     Copied,
-}
-
-impl CopyMethod {
-    fn and(self, other: CopyMethod) -> CopyMethod {
-        if self == CopyMethod::Cloned && other == CopyMethod::Cloned {
-            CopyMethod::Cloned
-        } else {
-            CopyMethod::Copied
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +58,9 @@ pub fn lock_artifacts(paths: &Paths, id: &str) -> Result<ArtifactsLock> {
         })?;
     file.lock()
         .map_err(|error| Error::io("locking", &path, error))?;
+    if !still_at_path(&file, &path)? {
+        return Err(Error::StackNotFound(id.to_owned()));
+    }
     Ok(ArtifactsLock { _file: file })
 }
 
@@ -129,20 +125,19 @@ pub fn pin_artifact_with(
             path: source.to_path_buf(),
         });
     }
-    let dir = paths.artifacts_dir(id)?;
     let stack_dir = paths.stack_dir(id)?;
     if !stack_dir.is_dir() {
         return Err(Error::StackNotFound(id.to_owned()));
     }
-    match fs::create_dir(&dir) {
-        Ok(()) => fs::set_permissions(&dir, fs::Permissions::from_mode(OWNER_ALL))
-            .map_err(|error| Error::io("creating", &dir, error))?,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(Error::io("creating", &dir, error)),
+    let dir = paths.artifacts_dir(id)?;
+    fsutil::ensure_private_dir(&dir)?;
+    if metadata.is_dir() {
+        refuse_containing_tree(paths, service, source, &dir)?;
     }
-    let mut number = artifact_copies(paths, id, service)?
-        .last()
-        .map_or(1, |copy| copy.number + 1);
+    let mut number = match artifact_copies(paths, id, service)?.last() {
+        Some(copy) => next_number(copy.number, source)?,
+        None => 1,
+    };
     for _ in 0..MAX_NUMBER_ATTEMPTS {
         let path = dir.join(format!("{service}.{number}"));
         match copy_artifact(source, &path, mode) {
@@ -155,7 +150,7 @@ pub fn pin_artifact_with(
                 });
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                number += 1;
+                number = next_number(number, source)?;
             }
             Err(error) => return Err(Error::io("copying", source, error)),
         }
@@ -168,6 +163,32 @@ pub fn pin_artifact_with(
             "every candidate path for the copy was taken",
         ),
     ))
+}
+
+fn next_number(number: u32, source: &Path) -> Result<u32> {
+    number.checked_add(1).ok_or_else(|| {
+        Error::io(
+            "copying",
+            source,
+            io::Error::other("the artifact copies have run out of numbers"),
+        )
+    })
+}
+
+fn refuse_containing_tree(paths: &Paths, service: &str, source: &Path, dir: &Path) -> Result<()> {
+    let canonical =
+        |path: &Path| fs::canonicalize(path).map_err(|error| Error::io("resolving", path, error));
+    let source_dir = canonical(source)?;
+    for inside in [canonical(dir)?, canonical(paths.root())?] {
+        if inside.starts_with(&source_dir) {
+            return Err(Error::ArtifactContainsState {
+                service: service.to_owned(),
+                path: source.to_path_buf(),
+                state: inside,
+            });
+        }
+    }
+    Ok(())
 }
 
 pub fn remove_old_copies(
@@ -190,19 +211,20 @@ pub fn remove_old_copies(
         if copy.number == current.number || Some(copy.number) == previous {
             continue;
         }
-        remove_copy(&copy.path)?;
+        remove_artifact_copy(&copy.path)?;
         removed.push(copy.path.clone());
     }
     Ok(removed)
 }
 
-fn remove_copy(path: &Path) -> Result<()> {
+pub fn remove_artifact_copy(path: &Path) -> Result<()> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(Error::io("removing", path, error)),
     };
     let removed = if metadata.is_dir() {
+        let _ = make_removable(path);
         fs::remove_dir_all(path)
     } else {
         fs::remove_file(path)
@@ -218,12 +240,14 @@ fn remove_copy(path: &Path) -> Result<()> {
 pub fn copy_artifact(source: &Path, destination: &Path, mode: CloneMode) -> io::Result<CopyMethod> {
     let metadata = fs::metadata(source)?;
     if metadata.is_dir() {
-        let copied = copy_dir(source, destination, mode);
-        if copied.is_err() && !already_exists(&copied) {
+        fs::create_dir(destination)?;
+        let copied = fs::set_permissions(destination, fs::Permissions::from_mode(OWNER_ALL))
+            .and_then(|()| copy_tree(source, destination, mode));
+        if copied.is_err() {
             let _ = make_removable(destination);
             let _ = fs::remove_dir_all(destination);
         }
-        copied
+        copied.map_err(inner_error)
     } else if metadata.is_file() {
         copy_file(source, destination, metadata.permissions().mode(), mode)
     } else {
@@ -234,56 +258,95 @@ pub fn copy_artifact(source: &Path, destination: &Path, mode: CloneMode) -> io::
     }
 }
 
-fn already_exists<T>(result: &io::Result<T>) -> bool {
-    matches!(result, Err(error) if error.kind() == io::ErrorKind::AlreadyExists)
+fn inner_error(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::AlreadyExists {
+        io::Error::other(format!("two entries collide in the copy: {error}"))
+    } else {
+        error
+    }
 }
 
 fn make_removable(path: &Path) -> io::Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
-    if metadata.is_dir() {
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let metadata = fs::symlink_metadata(&dir)?;
+        if !metadata.is_dir() {
+            continue;
+        }
         fs::set_permissions(
-            path,
+            &dir,
             fs::Permissions::from_mode(metadata.permissions().mode() | OWNER_ALL),
         )?;
-        for entry in fs::read_dir(path)? {
-            make_removable(&entry?.path())?;
-        }
+        let children: Vec<PathBuf> = fs::read_dir(&dir)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<io::Result<_>>()?;
+        pending.extend(children);
     }
     Ok(())
 }
 
-fn copy_dir(source: &Path, destination: &Path, mode: CloneMode) -> io::Result<CopyMethod> {
-    let source_mode = fs::metadata(source)?.permissions().mode();
-    fs::create_dir(destination)?;
-    fs::set_permissions(destination, fs::Permissions::from_mode(OWNER_ALL))?;
-    let mut method = CopyMethod::Cloned;
-    for entry in fs::read_dir(source)? {
-        let entry = entry?;
-        let from = entry.path();
-        let to = destination.join(entry.file_name());
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
-            std::os::unix::fs::symlink(fs::read_link(&from)?, &to)?;
-        } else if file_type.is_dir() {
-            method = method.and(copy_dir(&from, &to, mode)?);
-        } else if file_type.is_file() {
-            let permissions = entry.metadata()?.permissions().mode();
-            method = method.and(copy_file(&from, &to, permissions, mode)?);
-        } else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "{} is neither a file, a directory nor a symbolic link",
-                    from.display()
-                ),
-            ));
+struct Entry {
+    from: PathBuf,
+    to: PathBuf,
+    kind: fs::FileType,
+}
+
+fn copy_tree(source: &Path, destination: &Path, mode: CloneMode) -> io::Result<CopyMethod> {
+    let mut files = 0usize;
+    let mut cloned = 0usize;
+    let mut directories = vec![(
+        destination.to_path_buf(),
+        fs::metadata(source)?.permissions().mode(),
+    )];
+    let mut pending = vec![(source.to_path_buf(), destination.to_path_buf())];
+    while let Some((from_dir, to_dir)) = pending.pop() {
+        let entries: Vec<Entry> = fs::read_dir(&from_dir)?
+            .map(|entry| {
+                let entry = entry?;
+                Ok(Entry {
+                    from: entry.path(),
+                    to: to_dir.join(entry.file_name()),
+                    kind: entry.file_type()?,
+                })
+            })
+            .collect::<io::Result<_>>()?;
+        for entry in entries {
+            if entry.kind.is_symlink() {
+                std::os::unix::fs::symlink(fs::read_link(&entry.from)?, &entry.to)?;
+            } else if entry.kind.is_dir() {
+                let source_mode = fs::symlink_metadata(&entry.from)?.permissions().mode();
+                fs::create_dir(&entry.to)?;
+                fs::set_permissions(&entry.to, fs::Permissions::from_mode(OWNER_ALL))?;
+                directories.push((entry.to.clone(), source_mode));
+                pending.push((entry.from, entry.to));
+            } else if entry.kind.is_file() {
+                let permissions = fs::symlink_metadata(&entry.from)?.permissions().mode();
+                files += 1;
+                if copy_file(&entry.from, &entry.to, permissions, mode)? == CopyMethod::Cloned {
+                    cloned += 1;
+                }
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "{} is neither a file, a directory nor a symbolic link",
+                        entry.from.display()
+                    ),
+                ));
+            }
         }
     }
-    fs::set_permissions(
-        destination,
-        fs::Permissions::from_mode((source_mode & 0o7777) | OWNER_ALL),
-    )?;
-    Ok(method)
+    for (dir, source_mode) in directories.into_iter().rev() {
+        fs::set_permissions(
+            &dir,
+            fs::Permissions::from_mode((source_mode & KEPT_MODE_BITS) | OWNER_ALL),
+        )?;
+    }
+    Ok(if files > 0 && cloned == files {
+        CopyMethod::Cloned
+    } else {
+        CopyMethod::Copied
+    })
 }
 
 fn copy_file(
@@ -292,13 +355,28 @@ fn copy_file(
     permissions: u32,
     mode: CloneMode,
 ) -> io::Result<CopyMethod> {
-    let permissions = fs::Permissions::from_mode(permissions & 0o7777);
+    let permissions = fs::Permissions::from_mode(permissions & KEPT_MODE_BITS);
     #[cfg(target_os = "macos")]
     if mode == CloneMode::Auto {
         match clone_whole_file(source, destination) {
             Ok(()) => {
-                fs::set_permissions(destination, permissions)?;
-                return Ok(CopyMethod::Cloned);
+                let finished = fs::symlink_metadata(destination).and_then(|metadata| {
+                    if metadata.is_file() {
+                        fs::set_permissions(destination, permissions.clone())
+                    } else {
+                        Err(io::Error::other(format!(
+                            "{} stopped being a file while it was copied",
+                            source.display()
+                        )))
+                    }
+                });
+                return match finished {
+                    Ok(()) => Ok(CopyMethod::Cloned),
+                    Err(error) => {
+                        let _ = remove_artifact_copy(destination);
+                        Err(error)
+                    }
+                };
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Err(error),
             Err(_) => {}
@@ -343,6 +421,7 @@ fn fill(from: &mut File, to: &mut File, mode: CloneMode) -> io::Result<CopyMetho
     {
         return Ok(CopyMethod::Cloned);
     }
+    to.set_len(0)?;
     io::copy(from, to)?;
     Ok(CopyMethod::Copied)
 }
