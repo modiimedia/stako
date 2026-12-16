@@ -7,3 +7,9 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+arri = "0.86"
+regex = "1.13.2"
+saphyr = "0.4.1"
+saphyr-parser = "0.4.1"
+shell-words = "1.1.1"
+thiserror = "2.0.21"

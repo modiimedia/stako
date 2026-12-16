@@ -6,6 +6,7 @@ stako runs many isolated copies of a dev stack on one machine, each with its own
 
 - [`docs/design.md`](docs/design.md) is the plan: architecture, decisions, work plan and status. Read the section for your workstream before you start, and follow it. If the plan looks wrong, say so in your pull request instead of quietly doing something else.
 - [`docs/manifest.md`](docs/manifest.md) is the schema for `stako.yaml`.
+- [`docs/internals/`](docs/internals/) describes each crate's public API, for the crates that build on it.
 
 | Path | What it holds |
 |---|---|

@@ -1,6 +1,6 @@
 # The stako manifest (`stako.yaml`)
 
-> **Status: draft.** This describes the intended schema for v0.1. Nothing implements it yet, and any of it may change.
+> **Status: draft.** This describes the schema for v0.1. `crates/stako-manifest` implements it, and any of it may still change.
 
 A manifest declares every service in a stack, how each one runs, which ports it uses, how to tell it is healthy and what it depends on. It is the only place a port number appears: everything else gets its addresses from the environment stako sets.
 
@@ -26,9 +26,18 @@ profiles: { … }            # optional: named subsets of services
 | `version` | integer | yes | Schema version. Only `1` exists. |
 | `name` | string | yes | The manifest's identity. Lowercase letters, digits and `-`, starting with a letter, at most 40 characters. |
 | `compose` | object | no | How to run `compose:` services. See [Compose](#compose). |
-| `services` | map | yes | Service name → service. Names follow the same rules as `name`. |
+| `services` | map | yes | Service name → service. Names follow the same rules as `name`, and can't be `self`, `env`, `stack` or `manifest`, which templates use. |
 | `env` | map | no | Variables given to every service and to every command run with `stako exec` or `stako run`. See [Environment](#environment). |
-| `profiles` | map | no | Profile name → list of service names. See [Profiles](#profiles). |
+| `profiles` | map | no | Profile name → list of service names. Profile names follow the same rules as `name`. See [Profiles](#profiles). |
+
+### Values
+
+stako reads YAML with the YAML 1.2 core schema, and a field that expects text takes a value's text exactly as written:
+
+- Only `true` and `false` are booleans. `y`, `yes`, `no`, `on` and `off` are ordinary text, so `run: yes` runs `yes`.
+- A number in a text field keeps its spelling: `run: 123` runs `123`, and `env: { MODE: 0755 }` sets `MODE` to `0755`, not `493`. The same goes for list items, so `run: [sleep, 10]` works.
+- `~`, `null` and a missing value are empty. An empty value where text is expected is an error that names the field, such as `services.api.env.TOKEN: expected text but found an empty value`. Write `""` for an empty string.
+- Number fields, such as `port` and `version`, also accept a quoted number, such as `port: "4000"`.
 
 ## Services
 
@@ -48,6 +57,8 @@ services:
 
 Every service has exactly one **driver**: `run` or `compose`.
 
+Durations, such as `interval`, `timeout` and `stop.timeout`, are a whole number followed by `ms`, `s`, `m` or `h`: `500ms`, `30s`, `2m`.
+
 | Field | Type | Default | Meaning |
 |---|---|---|---|
 | `run` | command | — | Run a host process. See [Commands](#commands). |
@@ -56,14 +67,14 @@ Every service has exactly one **driver**: `run` or `compose`.
 | `cwd` | path | the manifest's directory | Working directory for `run`, relative to the manifest. |
 | `build` | command | — | Builds this service. Only with `run`. See [Builds and artifacts](#builds-and-artifacts). |
 | `artifact` | path | — | A built file to pin into the stack, relative to the manifest. Requires `build`. |
-| `port` | integer | — | Shorthand for `ports: { main: <port> }`. |
-| `ports` | map | — | Port name → the port to use in the default stack. See [Ports](#ports). |
+| `port` | integer | — | Shorthand for `ports: { main: <port> }`. From 1 to 65535. |
+| `ports` | map | — | Port name → the port to use in the default stack. Port names follow the same rules as `name`. See [Ports](#ports). |
 | `url` | string | — | This service's address, for others to reference as `{{ <service>.url }}`. |
 | `env` | map | — | Extra variables for this service, on top of the top-level `env`. |
 | `after` | map or list | — | What must be true before this service starts. See [Dependencies](#dependencies). |
 | `health` | object | — | How to tell the service is ready. Not allowed on tasks. See [Health checks](#health-checks). |
 | `restart` | `on-failure`, `always` or `never` | `on-failure` for services, `never` for tasks | When to restart the service after it exits. |
-| `stop` | object | `{ signal: SIGTERM, timeout: 10s }` | How to stop it. After `timeout`, stako sends `SIGKILL`. For `compose:` services only `timeout` applies. |
+| `stop` | object | `{ signal: SIGTERM, timeout: 10s }` | How to stop it. After `timeout`, which must be longer than zero, stako sends `SIGKILL`. `signal` is one of `SIGTERM`, `SIGINT`, `SIGQUIT`, `SIGHUP`, `SIGKILL`, `SIGUSR1` and `SIGUSR2`. For `compose:` services only `timeout` applies. |
 | `platform` | object | — | Overrides for one platform. See [Platforms](#platforms). |
 
 ## Commands
@@ -73,6 +84,8 @@ Every service has exactly one **driver**: `run` or `compose`.
 - **A string** is split into arguments like a shell command line, with quotes respected, but **no shell runs**: no pipes, redirects, globs or `$VAR` expansion.
 - **A list** is used as the argument vector exactly as written.
 - Use `["sh", "-c", "…"]` when you need a shell.
+- List items are text, so numbers in them keep their spelling: `[sleep, 10]` runs `sleep 10`.
+- Templates in a string are filled in after it is split, so a value with spaces in it, such as `{{ stack.dir }}`, stays one argument.
 
 `run` runs in `cwd`. `build` and `health.cmd` always run in the manifest's directory.
 
@@ -92,6 +105,8 @@ Each copy is written to a new path (`<stack dir>/artifacts/<service>.<n>`) and n
 In v0.1 an artifact is a single file. A service without `artifact` runs whatever its `run` command points at, every time it starts. Use that for interpreted code, or dev servers that watch for changes themselves.
 
 ## Ports
+
+`{{ <service>.port }}` is the same as `{{ <service>.ports.main }}`.
 
 ```yaml
 postgres:
@@ -151,11 +166,22 @@ stako also sets these itself, for every service and command:
 | `COMPOSE_PROJECT_NAME` | the stack's Compose project, if the manifest uses Compose |
 | `COMPOSE_FILE` | the manifest's Compose files, if it uses Compose, so `docker compose ps` works inside `exec` |
 
+Variable names use letters, digits and `_`, and don't start with a digit. The built-in names above can't be declared in `env`. Numbers and booleans, such as `FLAG: 1`, are used as written. A service's environment is built in this order, later entries winning: the top-level `env`, the service's `env`, its platform block's `env`, then the built-in variables. `COMPOSE_FILE` lists absolute paths separated by `:`.
+
 Ports are not set automatically. Anything that needs a port, a Compose file included, gets it from a variable declared in `env`, so every variable a stack uses can be found in the manifest.
 
 ## Templates
 
-String values can reference other values with `{{ … }}`. Spaces inside the braces are optional. Single braces are ordinary text, so JSON and GraphQL bodies need no escaping. Write `\{{` for a literal `{{`.
+String values can reference other values with `{{ … }}`. Spaces inside the braces are optional. Single braces are ordinary text, so JSON and GraphQL bodies need no escaping. Write `\{{` for a literal `{{`; any other backslash is ordinary text. A `{{` that is never closed is an error, even if a later `{{ … }}` is closed.
+
+Put `\{{` in a plain scalar or in single quotes. Inside YAML double quotes, `\{` is an invalid YAML escape, so write `\\{{` there:
+
+```yaml
+env:
+  PLAIN: \{{ not a template }}
+  SINGLE: 'echo \{{ not a template }}'
+  DOUBLE: "echo \\{{ not a template }}"
+```
 
 | Reference | Value |
 |---|---|
@@ -168,7 +194,7 @@ String values can reference other values with `{{ … }}`. Spaces inside the bra
 | `{{ stack.name }}`, `{{ stack.id }}`, `{{ stack.dir }}` | the stack's name, ID and state directory |
 | `{{ manifest.dir }}` | the directory containing `stako.yaml` |
 
-Templates are allowed in `run`, `url`, `env` values and every `health` field. They are **not** allowed in `build` and `artifact`, because builds happen before a stack has ports and are shared between stacks.
+Templates are allowed in `run`, `url`, `env` values and every `health` field (for `headers`, the values). They are **not** allowed in `build` and `artifact`, because builds happen before a stack has ports and are shared between stacks, nor in `cwd`, `compose` or the top-level `compose` section. `self` can only be used inside a service, not in the top-level `env`.
 
 Every service gets ports and a resolved `url`, even when a [profile](#profiles) doesn't start it, so references to it always work.
 
@@ -188,7 +214,7 @@ after:
 | `healthy` | its health check has passed; for a service with no `health`, the same as `started` |
 | `completed` | the task exited with status 0 (tasks only) |
 
-A list is shorthand: each service waits for `healthy`, each task for `completed`.
+A list is shorthand: each service waits for `healthy`, each task for `completed`. A service can appear in the list only once.
 
 ```yaml
 after: [postgres, migrate]
@@ -198,7 +224,7 @@ If something a service waits for fails (a task exits non-zero, a health check ti
 
 ## Health checks
 
-Exactly one check type, plus optional timing:
+Exactly one check type, plus optional timing. `interval` and `timeout` must be longer than zero.
 
 ```yaml
 health:
@@ -210,9 +236,9 @@ health:
 | Type | Passes when |
 |---|---|
 | `http` | an HTTP request gets an expected status. See [HTTP checks](#http-checks). |
-| `tcp: <port>` | a TCP connection to `127.0.0.1:<port>` succeeds. An integer, or a template such as `"{{ self.port }}"`. |
+| `tcp: <port>` | a TCP connection to `127.0.0.1:<port>` succeeds. An integer, or a template such as `"{{ self.port }}"` that resolves to one. |
 | `cmd: <command>` | the command exits with status 0. It runs with the service's environment. |
-| `log: <pattern>` | a line of the service's output matches the regular expression. |
+| `log: <pattern>` | a line of the service's output matches the regular expression. A pattern without templates is checked when the manifest loads. |
 
 A check runs until it passes once, then stops. In v0.1 there is no ongoing health monitoring: after that, `stako status` reports whether the process or container is still running.
 
@@ -243,10 +269,10 @@ health:
 |---|---|---|
 | `path` | — | Path relative to `{{ self.url }}`. |
 | `url` | — | A full URL instead of `path`, for a check on another port or host. Exactly one of `path` and `url`. |
-| `method` | `GET` | Any HTTP method. |
+| `method` | `GET` | Any HTTP method, such as `POST`. |
 | `headers` | none | Request headers. |
 | `body` | none | Request body, sent as is. |
-| `expect` | any 2xx | A status, or a list of statuses, that counts as healthy. |
+| `expect` | any 2xx | A status, or a list of statuses, that counts as healthy. Each is from 100 to 599, and a list can't be empty. |
 
 Redirects are not followed, so a `302` to a login page doesn't count as healthy unless `expect` says so.
 
@@ -263,9 +289,11 @@ profiles:
 
 ```yaml
 compose:
-  file: docker-compose.yml        # or a list of files
-  command: docker compose         # or: podman compose, nerdctl compose
+  file: docker-compose.yml        # required: a file, or a list of files
+  command: docker compose         # the default; or: podman compose, nerdctl compose
 ```
+
+File paths are relative to the manifest and can't contain `:`, because `COMPOSE_FILE` separates files with it.
 
 Each stack is its own Compose project, named `stako-<stack id>`, so named volumes and networks belong to the stack. stako's own `after` and `health` decide start order, not Compose's `depends_on`.
 
@@ -299,25 +327,31 @@ api:
       run: ["{{ self.artifact }}", "--use-io-uring"]
 ```
 
-Platforms are `macos` and `linux`. In v0.1 a platform block may only set `run`, `cwd` and `env`. The block for the current platform is merged into the service: `env` is merged key by key, and `run` and `cwd` replace the base value.
+Platforms are `macos` and `linux`. In v0.1 a platform block may only set `run`, `cwd` and `env`. The block for the current platform is merged into the service: `env` is merged key by key, and `run` and `cwd` replace the base value. A block can only replace `run` on a service that sets `run`, and a `compose:` service can't set `cwd` in one.
 
-Both blocks are checked for unknown fields on every platform, so a typo in the `linux` block is caught on a Mac.
+Both blocks are checked for unknown fields and unknown references on every platform, so a typo in the `linux` block is caught on a Mac.
 
 ## Validation
 
 A manifest fails to load if:
 
-- a required field is missing, or a field isn't known anywhere in the file, platform blocks included;
-- a name breaks the naming rules;
+- the YAML is invalid or repeats a key;
+- a required field is missing, a value has the wrong type, or a field isn't known anywhere in the file, platform blocks included;
+- a name breaks the naming rules, a service is named `self`, `env`, `stack` or `manifest`, or a variable name is invalid or is one stako sets itself;
 - a service has no driver, or both `run` and `compose`;
-- a `compose:` service is used without a top-level `compose`, or sets `build`, `artifact`, `cwd` or `stop.signal`;
+- a `compose:` service is used without a top-level `compose`, or sets `build`, `artifact`, `cwd` or `stop.signal`, or a platform block sets `run` on a service without `run`;
+- a command is empty or has an unclosed quote;
+- a value is empty where text is expected;
 - a service sets both `port` and `ports`;
-- a reference names something that isn't declared, or references form a cycle;
-- `after` names an unknown service, asks a task to be `healthy` or `started`, asks a service to be `completed`, or forms a cycle;
-- a task has a `health` check;
+- a reference names something that isn't declared, a template, or a broken `{{`, appears where templates aren't allowed, or references form a cycle;
+- `after` names an unknown service or the same service twice, asks a task to be `healthy` or `started`, asks a service to be `completed`, or forms a cycle;
+- a task has a `health` check, a check sets no check type or more than one, or a duration (including `stop.timeout`) is zero;
+- a `tcp` check without templates isn't a port, or a `log` pattern without templates isn't a valid regular expression;
 - an `http` check uses `path` on a service without `url`, or sets both or neither of `path` and `url`;
 - `artifact` is used without `build`, or `{{ self.artifact }}` without `artifact`;
 - two ports share a default, the manifest declares more than 100 ports, or a profile names an unknown service.
+
+Every problem is reported at once, each with the file, line, field path and reason. There are two exceptions. Invalid YAML or a repeated key is reported on its own. A value of the wrong type, such as text where a list is expected, is reported with every unknown field in the file, and the rest of the checks run once it is fixed.
 
 ## Not in version 1
 
