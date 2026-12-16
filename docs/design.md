@@ -446,8 +446,8 @@ Candidates, ordered by how much they'll matter once v0.1 is in use. We'll reorde
 | W2 State and ports | done | [#2](https://github.com/modiimedia/stako/pull/2) |
 | W3 Supervisor | done | [#4](https://github.com/modiimedia/stako/pull/4) |
 | W4 Compose driver | done | [#5](https://github.com/modiimedia/stako/pull/5) |
-| W5 CLI | in review | [#6](https://github.com/modiimedia/stako/pull/6) |
-| W6 Builds and artifacts | not started | — |
+| W5 CLI | done | [#6](https://github.com/modiimedia/stako/pull/6) |
+| W6 Builds and artifacts | in progress | — |
 | W7 Validation | not started | — |
 
 **Reviews:** the first draft of this document had a second-opinion review from Gemini on 2026-12-16. Every one of its 24 findings led to a change, some in a different form than suggested. The decision log marks the larger ones.
