@@ -418,6 +418,12 @@ impl<'a> Checker<'a> {
         if let Some(artifact) = &service.artifact {
             let path = format!("{base}.artifact");
             self.check_path(&path, artifact, "artifact");
+            if !artifact.trim().is_empty() && contains_manifest_dir(artifact) {
+                self.problem(
+                    &path,
+                    "`artifact` names the manifest's directory or one that contains it; name the file or directory the build produces",
+                );
+            }
             if service.build.is_none() {
                 self.problem(&path, "`artifact` needs a `build` that produces it");
             }
@@ -874,4 +880,17 @@ pub(crate) fn after_targets(service: &ServiceSpec) -> Vec<String> {
         Some(AfterSpec::List(names)) => names.clone(),
         Some(AfterSpec::Map(map)) => map.keys().cloned().collect(),
     }
+}
+
+fn contains_manifest_dir(artifact: &str) -> bool {
+    use std::path::Component;
+    let mut descends = 0usize;
+    for component in std::path::Path::new(artifact).components() {
+        match component {
+            Component::Normal(_) => descends += 1,
+            Component::ParentDir => descends = descends.saturating_sub(1),
+            Component::RootDir | Component::Prefix(_) | Component::CurDir => {}
+        }
+    }
+    descends == 0
 }

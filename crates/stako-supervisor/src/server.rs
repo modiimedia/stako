@@ -15,7 +15,7 @@ use crate::protocol::{
 };
 use crate::supervisor::{Shared, StartFailure};
 
-pub const MAX_REQUEST_LINE: usize = 64 * 1024;
+pub const MAX_REQUEST_LINE: usize = 1024 * 1024;
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -136,10 +136,12 @@ pub(crate) async fn serve_connection(shared: Arc<Shared>, stream: UnixStream) {
                 Ok(services) => Response::Done { services },
                 Err(error) => failure(error),
             },
-            Request::Restart { services } => match shared.restart(&services).await {
-                Ok(services) => Response::Done { services },
-                Err(error) => failure(error),
-            },
+            Request::Restart { services, updates } => {
+                match shared.restart(&services, updates).await {
+                    Ok(services) => Response::Done { services },
+                    Err(error) => failure(error),
+                }
+            }
             Request::Stop { services } => match shared.refuse(&services) {
                 Some(error) => failure(error),
                 None => Response::Done {

@@ -11,6 +11,7 @@ mod restarts;
 mod shutdown;
 mod spawning;
 mod support;
+mod updates;
 
 #[test]
 fn supervisor_harness() {

@@ -569,6 +569,24 @@ fn artifact_needs_build() {
 }
 
 #[test]
+fn artifact_cannot_be_the_manifest_directory_or_contain_it() {
+    for artifact in [".", "..", "./", "../x/..", "sub/../..", "/"] {
+        assert_problem(
+            &manifest_with(&format!(
+                "  a:\n    run: x\n    build: make\n    artifact: \"{artifact}\"\n"
+            )),
+            "services.a.artifact",
+            "the manifest's directory or one that contains it",
+        );
+    }
+    for artifact in ["dist", "../sibling", "../../target/debug/api", "/opt/site"] {
+        valid(&manifest_with(&format!(
+            "  a:\n    run: x\n    build: make\n    artifact: \"{artifact}\"\n"
+        )));
+    }
+}
+
+#[test]
 fn self_artifact_needs_artifact() {
     assert_problem(
         &manifest_with("  a:\n    run: \"{{ self.artifact }}\"\n"),

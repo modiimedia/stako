@@ -93,16 +93,20 @@ Durations, such as `interval`, `timeout` and `stop.timeout`, are a whole number 
 
 An artifact is a **snapshot, not a cache**. stako never decides whether an artifact is up to date: the build tool does.
 
-- **`stako up`** runs every distinct `build` command once, before leasing ports or starting anything, then copies each `artifact` into the stack's own directory. If nothing changed, the build tool finishes almost immediately.
-- **`stako <stack> restart <service>`** runs that service's `build`, copies the new artifact in, then restarts it. The build runs **before** anything stops: if it fails, the command reports the error and the running service is left untouched.
+- **`stako up`** and **`stako run`** run every distinct `build` command of the services they start once, before leasing ports or starting anything, then copy each `artifact` into the stack's own directory. A build that services share (the same command, after splitting) runs once, and each service gets its own copy. With `--profile`, builds of services the profile doesn't start are skipped. If nothing changed, the build tool finishes almost immediately. Build output goes to stderr, so `--json` output stays clean. If a build fails, nothing is leased and no stack exists.
+- **`stako <stack> restart <service>…`** runs the named services' builds, copies the new artifacts in, then restarts them. The build runs **before** anything stops: if it fails, the command prints the build's output, exits with status 1, and the running services are left untouched.
 - **`stako <stack> restart <service> --no-rebuild`** restarts the exact same copy. Use it to clear state or recover a stuck process without changing code.
 - **Automatic restarts** after a crash (`restart: on-failure`) never rebuild. New code reaches a running stack only when someone asks for a restart.
 
 Builds use the manifest in the directory the stack was started from, as it was when the stack started. A restart picks up code changes there, but not changes to `stako.yaml`: for those, start a new stack.
 
-Each copy is written to a new path (`<stack dir>/artifacts/<service>.<n>`) and never overwritten, because replacing a running executable fails on Linux and can get processes killed on macOS. Older copies are removed once nothing runs them. The copy uses copy-on-write where the filesystem supports it (APFS, btrfs, XFS), and keeps the file's permissions.
+Each copy is written to a new path (`<stack dir>/artifacts/<service>.<n>`, numbered from 1) and never overwritten, because replacing a running executable fails on Linux and can get processes killed on macOS. The copy uses copy-on-write where the filesystem supports it (`clonefile` on APFS, the `FICLONE` ioctl on btrfs and XFS), falling back to an ordinary copy, and keeps the file's permissions, so executables stay executable.
 
-In v0.1 an artifact is a single file. A service without `artifact` runs whatever its `run` command points at, every time it starts. Use that for interpreted code, or dev servers that watch for changes themselves.
+**Old copies.** After a `restart` that reached the supervisor, stako keeps each restarted service's current copy and the one before it, and deletes the rest. A copy that a running process was started from is therefore never deleted: the process that ran the previous copy has been stopped, and the copy is kept anyway in case something it started outlives it. Every copy is removed with the stack.
+
+**Directories.** An artifact can be a file or a directory, such as a built frontend. A directory is copied recursively: each file with copy-on-write where possible and its permissions kept, symbolic links as links (not followed), and subdirectories with their permissions plus read, write and search for the owner, so the stack can always be removed. Anything else inside, such as a socket, is an error. If `artifact` itself is a symbolic link, what it points to is copied. An `artifact` can't be the manifest's directory or one that contains it, such as `.` or `..`.
+
+A service without `artifact` runs whatever its `run` command points at, every time it starts. Use that for interpreted code, or dev servers that watch for changes themselves.
 
 ## Ports
 
@@ -350,7 +354,7 @@ A manifest fails to load if:
 - a task has a `health` check, a check sets no check type or more than one, or a duration (including `stop.timeout`) is zero;
 - a `tcp` check without templates isn't a port, or a `log` pattern without templates isn't a valid regular expression;
 - an `http` check uses `path` on a service without `url`, or sets both or neither of `path` and `url`;
-- `artifact` is used without `build`, or `{{ self.artifact }}` without `artifact`;
+- `artifact` is used without `build`, or `{{ self.artifact }}` without `artifact`, or `artifact` names the manifest's directory or one that contains it;
 - two ports share a default, the manifest declares more than 100 ports, or a profile names an unknown service.
 
 Every problem is reported at once, each with the file, line, field path and reason. There are two exceptions. Invalid YAML or a repeated key is reported on its own. A value of the wrong type, such as text where a list is expected, is reported with every unknown field in the file, and the rest of the checks run once it is fixed.
@@ -364,4 +368,3 @@ These came up in the design and are left for later:
 - **A Kubernetes driver**: services in a local cluster, one namespace per stack.
 - **Per-stack hostnames** (`{{ stack.host }}`): for browser cookies when stacks share `localhost`.
 - **Ongoing health monitoring**, and restarting services that become unhealthy.
-- **Directories as artifacts.**

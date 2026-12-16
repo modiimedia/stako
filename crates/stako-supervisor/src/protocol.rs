@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 
 use arri::{Arri, Decode, Encode, Number, Value};
-use stako_manifest::Kind;
+use stako_manifest::{Kind, ResolvedService};
 use stako_state::StackState;
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// A request from a client to a stack's supervisor. Every request gets one reply, except `follow_logs`, which streams `log` replies until the client disconnects.
 #[derive(Debug, Clone, PartialEq, Eq, Arri)]
@@ -22,10 +22,12 @@ pub enum Request {
         /// The services to stop.
         services: Vec<String>,
     },
-    /// Stop services, then start them again with their current resolved commands, and reply once they are ready.
+    /// Stop services, then start them again, and reply once they are ready. Services in `updates` are replaced first, all together or not at all, and keep their new definition for crash restarts.
     Restart {
         /// The services to restart.
         services: Vec<String>,
+        /// Service → its new resolved definition, such as one pointing at a new artifact copy. Each must be one of `services`, and keep its kind, driver, ports, `url` and `after`. Empty to restart with the current definitions.
+        updates: BTreeMap<String, ResolvedService>,
     },
     /// Stream each new log line.
     FollowLogs {
@@ -311,11 +313,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             line,
-            "{\"version\":1,\"type\":\"start\",\"services\":[\"api\"]}\n"
+            "{\"version\":2,\"type\":\"start\",\"services\":[\"api\"]}\n"
         );
         assert_eq!(
             encode_message(&Request::Status).unwrap(),
-            "{\"version\":1,\"type\":\"status\"}\n"
+            "{\"version\":2,\"type\":\"status\"}\n"
         );
         assert_eq!(
             decode_message::<Request>(&line).unwrap(),
@@ -324,7 +326,7 @@ mod tests {
             }
         );
         assert_eq!(
-            decode_message::<Request>("{\"type\":\"follow_logs\",\"services\":[],\"version\":1}")
+            decode_message::<Request>("{\"type\":\"follow_logs\",\"services\":[],\"version\":2}")
                 .unwrap(),
             Request::FollowLogs { services: vec![] }
         );
@@ -333,9 +335,9 @@ mod tests {
     #[test]
     fn a_different_version_is_reported_before_decoding() {
         assert_eq!(
-            decode_message::<Request>("{\"version\":2,\"type\":\"teleport\"}"),
+            decode_message::<Request>("{\"version\":1,\"type\":\"teleport\"}"),
             Err(ProtocolError::VersionMismatch {
-                theirs: 2,
+                theirs: 1,
                 ours: PROTOCOL_VERSION
             })
         );
@@ -353,9 +355,9 @@ mod tests {
             service: Some("db".to_owned()),
         });
         let line = encode_message(&reply).unwrap();
-        assert!(line.starts_with("{\"version\":1,\"type\":\"error\",\"kind\":\"service_failed\""));
+        assert!(line.starts_with("{\"version\":2,\"type\":\"error\",\"kind\":\"service_failed\""));
         assert_eq!(decode_message::<Response>(&line).unwrap(), reply);
         let ready = encode_message(&StartupEvent::Ready).unwrap();
-        assert_eq!(ready, "{\"version\":1,\"type\":\"ready\"}\n");
+        assert_eq!(ready, "{\"version\":2,\"type\":\"ready\"}\n");
     }
 }

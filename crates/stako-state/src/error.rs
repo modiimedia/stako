@@ -55,6 +55,16 @@ pub enum Error {
     DefaultPortsTaken(DefaultPortsTaken),
     #[error("stack {0} is already running: its supervisor.lock is held")]
     StackLocked(String),
+    #[error(
+        "the build finished, but service `{service}`'s artifact {} does not exist; check `artifact` in stako.yaml",
+        path.display()
+    )]
+    ArtifactMissing { service: String, path: PathBuf },
+    #[error(
+        "service `{service}`'s artifact {} is neither a file nor a directory",
+        path.display()
+    )]
+    ArtifactNotCopyable { service: String, path: PathBuf },
     #[error("file descriptor {fd} is not the supervisor.lock of stack {id}")]
     NotSupervisorLock { fd: i32, id: String },
 }

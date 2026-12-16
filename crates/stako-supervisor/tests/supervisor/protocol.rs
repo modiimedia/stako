@@ -55,8 +55,13 @@ services:
     stack.ready();
     let socket = stack.paths.socket_path(&stack.id).unwrap();
     let mut stream = UnixStream::connect(&socket).unwrap();
+    stream.write_all(b"\xff\xfe\n").unwrap();
     stream
-        .write_all(b"\xff\xfe\n{\"version\":1,\"type\":\"status\"}\n")
+        .write_all(
+            stako_supervisor::encode_message(&stako_supervisor::Request::Status)
+                .unwrap()
+                .as_bytes(),
+        )
         .unwrap();
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut line = String::new();
@@ -105,7 +110,7 @@ fn a_supervisor_with_another_protocol_version_is_reported() {
         error,
         ClientError::VersionMismatch {
             supervisor: 999,
-            client: 1
+            client: stako_supervisor::PROTOCOL_VERSION
         }
     ));
     let message = error.to_string();
