@@ -267,11 +267,24 @@ crates/
   stako-supervisor/   driver trait, run driver, health checks, ordering, logs, socket API
     src/drivers/compose.rs   the Compose driver
   stako-cli/          the `stako` binary: argument parsing, commands, output
+xtask/                repo tooling, starting with the comment checker (`cargo xtask comments`)
 examples/
   shopfront/          a small runnable stack used by the end-to-end tests
 tests/
   e2e/                scenario tests that run the real binary
 ```
+
+### No source comments
+
+Source files contain no comments. The reason behind code goes in a name, a type, a test, or the docs, because comments drift out of date and nothing checks them. `cargo xtask comments` enforces this in CI, and `cargo xtask comments --strip --diff` removes comments from changed files.
+
+It checks Rust, TOML, YAML and shell files, and skips Markdown and SQL. Allowed:
+
+- shebangs;
+- Rust doc comments that become user-facing text: on types deriving clap's `Parser`, `Args`, `Subcommand` or `ValueEnum`, or `schemars::JsonSchema`, and on their fields and variants. These are the CLI's `--help` and the manifest schema's descriptions;
+- one comment directly after a `stako-allow-comment` marker, for a person's deliberate choice. Agents don't add the marker to keep their own comments.
+
+Text that only looks like a comment, such as `#` or `//` inside a string or a heredoc, isn't one.
 
 ### Testing
 
@@ -284,11 +297,11 @@ tests/
 
 Each workstream is sized for one agent and ends in a pull request to `master`. The project manager (Claude) writes the brief for each one, reviews every pull request against this document, and keeps [Status](#status) up to date.
 
-**Second-opinion reviews.** Changes to this document, and the pull requests for W1, W2, W3, W4 and W6, also get a read-only review from a model trained by a different team (currently Gemini, through the Antigravity CLI in plan mode). It catches things one model family consistently misses. Its findings are weighed like any reviewer's: the project manager decides which to act on and records design changes in the [decision log](#decision-log).
+**Second-opinion reviews.** Substantive changes to this document, and the pull requests for W1, W2, W3, W4 and W6, also get a read-only review from a model trained by a different team (currently Gemini, through the Antigravity CLI in plan mode). It catches things one model family consistently misses. Its findings are weighed like any reviewer's: the project manager decides which to act on and records design changes in the [decision log](#decision-log).
 
 | # | Workstream | Depends on | Done when |
 |---|---|---|---|
-| W0 | **Scaffolding.** The workspace and its four crates, CI on Linux and macOS (fmt, clippy, tests), `CONTRIBUTING.md`, and `examples/shopfront` made runnable: tiny Rust `api` and `worker` programs plus SQL migrations, so the example needs only Rust and Docker. | — | CI passes on both platforms, and the example's programs build. |
+| W0 | **Scaffolding.** The workspace and its four crates, CI on Linux and macOS (fmt, clippy, tests), `AGENTS.md` and `CONTRIBUTING.md`, the [comment checker](#no-source-comments), and `examples/shopfront` made runnable: tiny Rust `api` and `worker` programs plus SQL migrations, so the example needs only Rust and Docker. | — | CI passes on both platforms, including the comment check. The checker has tests for every allowed case and for comment-like text in strings. The example's programs build. |
 | W1 | **Manifest.** Types for everything in [manifest.md](manifest.md), YAML loading with unknown fields rejected (platform blocks included), every validation rule, `{{ }}` templates resolved for a given set of ports and stack facts, profiles, platform merging, and the JSON Schema. | W0 | Every validation rule has a test. `examples/shopfront` loads, validates against the generated JSON Schema, and resolves both in full and with `--profile test`. Errors name the file, field and reason. |
 | W2 | **State and ports.** State paths and socket directories (with the safety checks), the registry entry format, `registry.lock`, port leasing with the machine-wide overlap and busy-port checks, the ephemeral range and exclusions, the machine config file, `--default-ports` claims with holder names and OS hints, stack directories, `supervisor.lock`, `processes.json` and liveness. | W0 | Many processes leasing at once never overlap. Tests cover default-port conflicts between two manifests, skipping busy and excluded blocks, a pool overlapping the ephemeral range, naming the process holding a port, and a killed lock holder being seen as crashed. |
 | W3 | **Supervisor.** The driver trait and run driver, process groups and process records, `after` ordering and failure, tasks, all four health checks with attempt limits, restart policies with backoff, logs with timestamps and rotation, the socket API with version checks, the startup pipe, orderly shutdown. | W1, W2 | Integration tests on both platforms cover start order, tasks, a failing dependency stopping `up`, each health check, crash restarts, log rotation, a version mismatch, and cleaning up after the supervisor is killed with `SIGKILL`. |
@@ -367,13 +380,14 @@ Candidates, ordered by how much they'll matter once v0.1 is in use. We'll reorde
 | 2026-12-16 | Health checks only decide readiness in v0.1; `wait` is deferred | Ongoing checks took no action in v0.1, and `up`, `start` and `restart` already wait. (Gemini review) |
 | 2026-12-16 | `stako ls` shows every stack on the machine; `prune` only touches your own unless told otherwise | Agents working across several projects shouldn't miss stacks, or delete other people's. (Gemini review) |
 | 2026-12-16 | `--default-ports` conflicts are checked across every stack on the machine | Two manifests can declare the same port. (Gemini review) |
+| 2026-12-16 | No source comments, enforced by `cargo xtask comments` in CI | Comments drift and nothing checks them; names, types, tests and docs do. The checker is written in Rust so the project needs only the Rust toolchain. |
 | 2026-12-16 | Blocks avoid the OS's ephemeral range as configured, well-known dev ports and user exclusions; a stack never moves to new ports once started | The OS and other programs take ports stako can't predict. Moving a running stack would leave services with stale addresses. |
 
 ## Status
 
 | Workstream | State | Pull request |
 |---|---|---|
-| W0 Scaffolding | not started | — |
+| W0 Scaffolding | in progress | — |
 | W1 Manifest | not started | — |
 | W2 State and ports | not started | — |
 | W3 Supervisor | not started | — |
