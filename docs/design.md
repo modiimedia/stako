@@ -405,7 +405,7 @@ Candidates, ordered by how much they'll matter once v0.1 is in use. We'll reorde
 |---|---|---|
 | W0 Scaffolding | done | [#1](https://github.com/modiimedia/stako/pull/1) |
 | W1 Manifest | in progress | — |
-| W2 State and ports | in progress | — |
+| W2 State and ports | done | [#2](https://github.com/modiimedia/stako/pull/2) |
 | W3 Supervisor | not started | — |
 | W4 Compose driver | not started | — |
 | W5 CLI | not started | — |
