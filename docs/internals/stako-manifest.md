@@ -25,6 +25,7 @@ A `Manifest` that exists is valid: every rule in the spec has been checked, and 
 | `name()`, `path()`, `dir()` | The manifest's name, its absolute path, and the directory relative paths start from. |
 | `service_names()`, `profile_names()` | Sorted names. |
 | `uses_compose()` | Whether the manifest has a top-level `compose` section, and so whether stacks get a Compose project. |
+| `compose_files()`, `compose_command()` | The Compose files as absolute paths (empty without Compose), and the Compose command as an argument vector (`None` without Compose, `["docker", "compose"]` when the manifest doesn't set one). `stako up` records both in the stack's registry entry, so cleanup works without the manifest. |
 | `port_requests() -> Vec<PortRequest>` | Every declared port as `{ service, name, default }`, sorted by service then port name. A request's index is its position inside a stack's port block. `PortRequest::key()` gives the `PortKey` used in `StackFacts::ports`. The `port:` shorthand is the port named `main`. |
 | `profile_services(Option<&str>) -> Result<BTreeSet<String>, UnknownProfile>` | The services to start: all of them with `None`, otherwise the profile's services plus everything they depend on through `after`. |
 | `builds() -> Vec<Build>` | Each distinct `build` command once, as `{ argv, cwd, targets }`, where each target is `{ service, artifact }` with the artifact's absolute source path. Commands are compared after splitting, so `cargo build` and `[cargo, build]` are one build. |

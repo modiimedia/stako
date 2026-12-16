@@ -1107,7 +1107,14 @@ dependencies = [
 name = "stako-cli"
 version = "0.0.0"
 dependencies = [
+ "arri",
  "clap",
+ "humantime",
+ "libc",
+ "stako-manifest",
+ "stako-state",
+ "stako-supervisor",
+ "tempfile",
 ]
 
 [[package]]

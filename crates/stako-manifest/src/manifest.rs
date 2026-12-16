@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use crate::error::LoadError;
 use crate::load;
 use crate::resolve::{self, PortRequest, ResolveError, ResolvedStack, StackFacts};
-use crate::spec::ManifestSpec;
+use crate::spec::{ManifestSpec, StringOrList};
 use crate::validate::{after_targets, declared_ports};
 
 #[derive(Debug, Clone)]
@@ -76,6 +76,31 @@ impl Manifest {
 
     pub fn uses_compose(&self) -> bool {
         self.spec.compose.is_some()
+    }
+
+    pub fn compose_files(&self) -> Vec<PathBuf> {
+        let Some(compose) = &self.spec.compose else {
+            return Vec::new();
+        };
+        let files = match &compose.file {
+            StringOrList::String(file) => std::slice::from_ref(file),
+            StringOrList::List(files) => files.as_slice(),
+        };
+        files
+            .iter()
+            .map(|file| load::relative_to(self.dir(), file))
+            .collect()
+    }
+
+    pub fn compose_command(&self) -> Option<Vec<String>> {
+        let compose = self.spec.compose.as_ref()?;
+        Some(match &compose.command {
+            Some(command) => resolve::plain_argv(command),
+            None => resolve::DEFAULT_COMPOSE_COMMAND
+                .iter()
+                .map(|word| (*word).to_owned())
+                .collect(),
+        })
     }
 
     pub fn port_requests(&self) -> Vec<PortRequest> {

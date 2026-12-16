@@ -112,7 +112,7 @@ Most callers never use `Registry::lock` directly: `create_stack` and `remove_sta
 | `generate_name(manifest_name)` | `<prefix>-<4 random characters>`. `default_name_prefix` lowercases the manifest name, replaces other characters with `-`, drops anything before the first letter, and trims it so the whole name fits in 63 characters; it falls back to `stack`. |
 | `check_name_available(paths, name)` | Validates a name and checks the registry (read-only) for a stack using it. For `up`'s first step, before builds run. `create_stack` checks again under the lock. |
 
-A name in use, including by a crashed stack, fails with `Error::NameTaken { name, holder_id }`.
+A name in use, including by a crashed stack, fails with `Error::NameTaken { name, holder_id }`, and so does a name equal to another stack's id. A generated id is never another stack's name either, so `stako <word>` can't match one stack by name and another by id.
 
 ## Ports
 
