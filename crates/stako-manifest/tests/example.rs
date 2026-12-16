@@ -60,6 +60,29 @@ fn the_example_is_found_from_a_subdirectory() {
 }
 
 #[test]
+fn the_example_reports_its_compose_settings() {
+    let manifest = example();
+    assert_eq!(
+        manifest.compose_files(),
+        [example_dir()
+            .canonicalize()
+            .unwrap()
+            .join("docker-compose.yml")]
+    );
+    assert_eq!(
+        manifest.compose_command(),
+        Some(vec!["docker".to_owned(), "compose".to_owned()])
+    );
+    let plain = Manifest::parse(
+        "version: 1\nname: plain\nservices:\n  a:\n    run: sleep 1\n",
+        Path::new("/work/stako.yaml"),
+    )
+    .unwrap();
+    assert!(plain.compose_files().is_empty());
+    assert_eq!(plain.compose_command(), None);
+}
+
+#[test]
 fn a_missing_manifest_is_reported() {
     let error = Manifest::find(Path::new("/")).unwrap_err();
     assert!(matches!(error, LoadError::NotFound { .. }), "{error}");

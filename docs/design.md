@@ -85,7 +85,7 @@ There is one binary, `stako`. It acts as the CLI, and as a stack's supervisor wh
 |---|---|
 | State root | `$STAKO_HOME`, default `~/.local/state/stako` on both platforms |
 | Registry | `<root>/registry.json`, plus `<root>/registry.lock`, which is never replaced |
-| Stack directory | `<root>/stacks/<id>/`: manifest snapshot, the resolved stack (`resolved.json`), logs, `supervisor.log`, pinned artifacts, `supervisor.lock`, `processes.json`, `last_activity` |
+| Stack directory | `<root>/stacks/<id>/`: manifest snapshot (`stako.yaml`), the resolved stack (`resolved.json`), logs, `supervisor.log`, pinned artifacts, `supervisor.lock`, `processes.json`, `last_activity` |
 | Machine config | `~/.config/stako/config.toml`, optional. See [Machine config](#machine-config). |
 | Supervisor sockets | `$XDG_RUNTIME_DIR/stako/` on Linux, falling back to `/tmp/stako-<uid>/`; `/tmp/stako-<uid>/` on macOS. If `$STAKO_HOME` is set, the directory name gets a short hash of it (`stako-<hash>`, `stako-<uid>-<hash>`), so isolated test setups don't share sockets. Each stack's socket is `<id>.sock`. |
 
@@ -180,7 +180,7 @@ Changing the pool only affects stacks started afterwards.
 
 If a service fails to start, `up` prints the last 30 lines of its log, leaves the stack in place so it can be inspected, and exits non-zero. The supervisor keeps running, with the stack `degraded`, and services that don't wait on the failed one keep starting. `stako <stack> down` removes it.
 
-If `up` is interrupted, it stops whatever it has started and releases the lease before exiting.
+If `up` is interrupted (`SIGINT`, `SIGTERM` or `SIGHUP`) after it has leased ports, it stops whatever it has started and releases the lease before exiting with 128 plus the signal. Before the lease, nothing needs undoing, so the signal's default action applies.
 
 ### Supervisor
 
@@ -209,7 +209,7 @@ If `up` is interrupted, it stops whatever it has started and releases the lease 
 
 `exec` records activity, then replaces itself with the command, so signals, the terminal and the exit code behave exactly as if the command ran directly.
 
-`run` starts a stack, runs the command, then removes the stack. It forwards `SIGINT` and `SIGTERM` to the command, and removes the stack however the command ends. If the stack fails to start, `run` prints the failing service's last log lines, removes the stack (unless `--keep`), and exits non-zero without running the command.
+`run` starts a stack, runs the command, then removes the stack. It forwards `SIGINT`, `SIGTERM` and `SIGHUP` to the command when another process sent them; a terminal's Ctrl-C already reaches the command, which shares `run`'s process group, so it isn't sent twice. It removes the stack however the command ends. If the stack fails to start, `run` prints the failing service's last log lines, removes the stack (unless `--keep`), and exits with 125 without running the command.
 
 `env` prints `export NAME='value'` lines, quoted safely for POSIX shells, or JSON with `--json`.
 
@@ -248,7 +248,23 @@ Agents often guess the other order (`stako logs my-stack`). When the first word 
 | `stako <stack> stop <service> [--force]`, `start <service> [--force]` | Stop or start one service. `start` waits until it's ready. |
 | `stako <stack> down [--force]` | Stop everything and remove the stack. |
 
-Every command that prints information takes `--json`. Progress messages go to stderr, and results to stdout.
+Every command that prints information takes `--json`. Progress messages go to stderr, and results to stdout. `up --json` prints its object on failure too, with a `failure` field holding the failed service, the reason and its last log lines.
+
+A stack can be named by its name or its id. `start`, `stop` and `restart` take one or more services. `ls -l` is `--label`; `ls --long` adds the id, profile, ports, source directory and labels. `logs --json` prints one object per line. `validate --profile P` shows the example stack for one profile. `stop` stops only the named services, and says so in its `--help`.
+
+Exit codes are the same for every command:
+
+| Code | Meaning |
+|---|---|
+| 0 | Success. |
+| 1 | The command failed, including a stack that failed to start. |
+| 2 | Usage: bad arguments, no stack given, or the wrong word order. |
+| 3 | No such stack. |
+| 4 | The stack belongs to someone else, and `--force` wasn't given. |
+| 125 | `run` or `exec`: stako itself failed before the command ran. |
+| 126, 127 | `run` or `exec`: the command couldn't be run, or wasn't found. |
+
+`run` otherwise exits with its command's code, or 128 plus the signal that ended it. How each command maps onto the crates is in [stako-cli internals](internals/stako-cli.md).
 
 ## Implementation
 
@@ -414,6 +430,10 @@ Candidates, ordered by how much they'll matter once v0.1 is in use. We'll reorde
 | 2026-12-16 | In a stack that uses Compose, every process the supervisor starts drops inherited `COMPOSE_*` variables before the stack's environment is applied | Variables such as `COMPOSE_PROFILES`, `COMPOSE_ENV_FILES` and `COMPOSE_PATH_SEPARATOR` from the user's shell change what Compose does, including `docker compose exec` in health checks and tasks. `exec` and `run` should do the same. (W4 review) |
 | 2026-12-16 | A stop command's output goes to the service's log, and its failure, or the service still running two seconds after it succeeds, leads to `SIGTERM` on the service's group | A `compose stop` that fails (a broken Compose file) or that runs before `up` started the container used to leave the container running and wait out the whole timeout. `SIGTERM` makes the attached `up` stop the container. (W4 review) |
 | 2026-12-16 | `compose.command` must accept Docker Compose v2's commands and flags, including `down` by project name without `-f` | v0.1 is tested only with Docker Compose; other implementations work only as far as they accept the same. (W4 review) |
+| 2026-12-16 | One set of exit codes for every command: 1 failure, 2 usage, 3 no such stack, 4 another owner's stack; `run` and `exec` keep 125–127 for stako's own failures and the command's, as `env` and container runners do | Agents branch on exit codes; `run` must pass its command's codes through, so stako's own failures there need codes commands rarely use. (W5) |
+| 2026-12-16 | `run` forwards a signal to its command only when another process sent it | A terminal's Ctrl-C already reaches the command, which shares the process group; forwarding it again would make programs that treat a second interrupt as "force quit" skip their cleanup. (W5) |
+| 2026-12-16 | `up --json` prints its object even when the stack fails to start, with a `failure` field | An agent capturing stdout gets the stack's name and the failed service's log in one place, and can still inspect or remove the stack. (W5) |
+| 2026-12-16 | A stack whose Compose project or leftover processes couldn't be removed is kept in the registry | Volumes hold data and processes hold ports; a later `down` or `prune` retries instead of forgetting them. (W5, W4) |
 
 ## Status
 
@@ -424,7 +444,7 @@ Candidates, ordered by how much they'll matter once v0.1 is in use. We'll reorde
 | W2 State and ports | done | [#2](https://github.com/modiimedia/stako/pull/2) |
 | W3 Supervisor | done | [#4](https://github.com/modiimedia/stako/pull/4) |
 | W4 Compose driver | done | [#5](https://github.com/modiimedia/stako/pull/5) |
-| W5 CLI | in progress | — |
+| W5 CLI | in review | [#6](https://github.com/modiimedia/stako/pull/6) |
 | W6 Builds and artifacts | not started | — |
 | W7 Validation | not started | — |
 

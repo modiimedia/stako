@@ -80,3 +80,8 @@ pub fn stop_leftover_processes(
     .save(paths, id)?;
     Ok(report)
 }
+
+pub fn remove_compose_project(entry: &stako_state::StackEntry) -> Result<(), crate::Error> {
+    let _ = entry;
+    Ok(())
+}
