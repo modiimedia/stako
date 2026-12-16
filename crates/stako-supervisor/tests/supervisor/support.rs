@@ -75,6 +75,7 @@ pub struct Fixture {
     pub work: PathBuf,
     pub log_max_bytes: Option<u64>,
     pub start: Option<Vec<String>>,
+    pub env: Vec<(String, String)>,
 }
 
 pub struct Prepared {
@@ -94,6 +95,7 @@ impl Fixture {
             _dir: dir,
             log_max_bytes: None,
             start: None,
+            env: Vec::new(),
         }
     }
 
@@ -134,6 +136,7 @@ impl Fixture {
             .env(HARNESS_ENV, id)
             .env("STAKO_HOME", self.paths.root())
             .current_dir(&self.work);
+        command.envs(self.env.iter().map(|(key, value)| (key, value)));
         if let Some(bytes) = self.log_max_bytes {
             command.env(LOG_BYTES_ENV, bytes.to_string());
         }

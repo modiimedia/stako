@@ -8,6 +8,8 @@ use crate::spec::{
 };
 use crate::template::{self, Reference, Segment, Subject};
 
+const COMPOSE_ENV_PROBLEM: &str = "a `compose:` service can't set `env`: Compose services take their variables from the top-level `env`, which every Compose command gets";
+
 pub(crate) const MAX_NAME_LENGTH: usize = 40;
 pub(crate) const MAX_PORTS: usize = 100;
 pub(crate) const RESERVED_SERVICE_NAMES: &[&str] = &["self", "env", "stack", "manifest"];
@@ -474,7 +476,11 @@ impl<'a> Checker<'a> {
                     }
                     self.check_path(&cwd_path, cwd, "cwd");
                 }
-                self.check_env_map(&format!("{path}.env"), block.env(), &scope);
+                let env_path = format!("{path}.env");
+                if service.compose.is_some() && !block.env().is_empty() {
+                    self.problem(&env_path, COMPOSE_ENV_PROBLEM);
+                }
+                self.check_env_map(&env_path, block.env(), &scope);
             }
         }
     }
@@ -518,6 +524,9 @@ impl<'a> Checker<'a> {
                     format!("a `compose:` service can't set `{field}`"),
                 );
             }
+        }
+        if !service.env().is_empty() {
+            self.problem(format!("{base}.env"), COMPOSE_ENV_PROBLEM);
         }
     }
 

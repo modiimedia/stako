@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 use stako_manifest::{Driver, ResolvedCompose, ResolvedService};
@@ -11,8 +12,8 @@ use crate::error::Error;
 
 pub const DEFAULT_COMPOSE_COMMAND: [&str; 2] = ["docker", "compose"];
 pub const TEARDOWN_DIR: &str = "/";
-const COMPOSE_VARIABLE_PREFIX: &str = "COMPOSE_";
-const STDERR_TAIL_LINES: usize = 10;
+pub const COMPOSE_VARIABLE_PREFIX: &str = "COMPOSE_";
+const OUTPUT_TAIL_LINES: usize = 10;
 
 pub struct ComposeDriver {
     project: String,
@@ -33,7 +34,18 @@ impl ComposeDriver {
         }
     }
 
-    fn argv<'a>(&self, arguments: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    fn command(&self, arguments: &[&str]) -> Result<LaunchCommand, DriverError> {
+        if self.command.is_empty() {
+            return Err(DriverError("the Compose command is empty".to_owned()));
+        }
+        if self.project.is_empty() {
+            return Err(DriverError("the Compose project name is empty".to_owned()));
+        }
+        if self.files.is_empty() || self.files.iter().any(String::is_empty) {
+            return Err(DriverError(
+                "the stack names no Compose file, or an empty one".to_owned(),
+            ));
+        }
         let mut argv = self.command.clone();
         argv.push("-p".to_owned());
         argv.push(self.project.clone());
@@ -41,22 +53,12 @@ impl ComposeDriver {
             argv.push("-f".to_owned());
             argv.push(file.clone());
         }
-        argv.extend(arguments.into_iter().map(str::to_owned));
-        argv
-    }
-
-    fn command(
-        &self,
-        arguments: Vec<&str>,
-        env: &BTreeMap<String, String>,
-    ) -> Result<LaunchCommand, DriverError> {
-        if self.command.is_empty() {
-            return Err(DriverError("the Compose command is empty".to_owned()));
-        }
+        argv.extend(arguments.iter().map(|word| (*word).to_owned()));
         Ok(LaunchCommand {
-            argv: self.argv(arguments),
+            argv,
             cwd: self.cwd.clone(),
-            env: env.clone(),
+            env: self.client_env.clone(),
+            env_remove: Vec::new(),
         })
     }
 }
@@ -82,6 +84,21 @@ fn whole_seconds(timeout: Duration) -> u64 {
     timeout.as_millis().div_ceil(1000).max(1) as u64
 }
 
+pub(crate) fn compose_variables(keys: impl IntoIterator<Item = OsString>) -> Vec<String> {
+    let mut names: Vec<String> = keys
+        .into_iter()
+        .filter_map(|key| key.into_string().ok())
+        .filter(|key| key.starts_with(COMPOSE_VARIABLE_PREFIX))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+pub(crate) fn inherited_compose_variables() -> Vec<String> {
+    compose_variables(std::env::vars_os().map(|(key, _)| key))
+}
+
 impl ServiceDriver for ComposeDriver {
     fn name(&self) -> &'static str {
         "compose"
@@ -101,31 +118,28 @@ impl ServiceDriver for ComposeDriver {
         if targets.is_empty() {
             return Ok(Vec::new());
         }
-        let mut arguments = vec!["create"];
+        let mut arguments = vec!["up", "--no-start", "--no-deps"];
         arguments.extend(targets);
-        Ok(vec![self.command(arguments, &self.client_env)?])
+        Ok(vec![self.command(&arguments)?])
     }
 
     fn launch(&self, name: &str, service: &ResolvedService) -> Result<LaunchCommand, DriverError> {
         let target = compose_service(name, service)?;
-        self.command(
-            vec![
-                "up",
-                "--no-deps",
-                "--no-log-prefix",
-                "--no-color",
-                "--exit-code-from",
-                target,
-                target,
-            ],
-            &service.env,
-        )
+        self.command(&[
+            "up",
+            "--no-deps",
+            "--no-log-prefix",
+            "--no-color",
+            "--exit-code-from",
+            target,
+            target,
+        ])
     }
 
     fn stop(&self, name: &str, service: &ResolvedService) -> StopAction {
         let seconds = whole_seconds(service.stop.timeout()).to_string();
         match compose_service(name, service)
-            .and_then(|target| self.command(vec!["stop", "-t", &seconds, target], &service.env))
+            .and_then(|target| self.command(&["stop", "-t", &seconds, target]))
         {
             Ok(command) => StopAction::Command(command),
             Err(_) => StopAction::Signal(service.stop.signal),
@@ -133,14 +147,70 @@ impl ServiceDriver for ComposeDriver {
     }
 }
 
-pub(crate) fn teardown_command(entry: &StackEntry) -> Option<Command> {
-    let uses_compose = entry.compose_command.is_some() || !entry.compose_files.is_empty();
-    if entry.compose_project.is_empty() || !uses_compose {
-        return None;
+pub(crate) fn output_tail(output: &Output) -> String {
+    let pick = |bytes: &[u8]| {
+        let text = String::from_utf8_lossy(bytes);
+        let mut tail: Vec<String> = text
+            .lines()
+            .rev()
+            .filter(|line| !line.trim().is_empty())
+            .take(OUTPUT_TAIL_LINES)
+            .map(str::to_owned)
+            .collect();
+        tail.reverse();
+        tail
+    };
+    let stderr = pick(&output.stderr);
+    if stderr.is_empty() {
+        pick(&output.stdout).join("\n")
+    } else {
+        stderr.join("\n")
+    }
+}
+
+fn uses_compose(entry: &StackEntry) -> bool {
+    entry.compose_command.is_some() || !entry.compose_files.is_empty()
+}
+
+fn teardown_error(entry: &StackEntry, message: impl Into<String>) -> Error {
+    Error::Compose {
+        project: entry.compose_project.clone(),
+        message: message.into(),
+    }
+}
+
+pub(crate) fn teardown_command(
+    entry: &StackEntry,
+    inherited: impl IntoIterator<Item = OsString>,
+) -> Result<Command, Error> {
+    if !stako_state::is_valid_stack_id(&entry.id) {
+        return Err(teardown_error(
+            entry,
+            format!(
+                "refusing to remove it: `{}` is not a valid stack id",
+                entry.id
+            ),
+        ));
+    }
+    let expected = StackEntry::compose_project_for(&entry.id);
+    if entry.compose_project != expected {
+        return Err(teardown_error(
+            entry,
+            format!(
+                "refusing to remove it, because stack {} owns only the project `{expected}`",
+                entry.id
+            ),
+        ));
     }
     let compose = match &entry.compose_command {
-        Some(command) if !command.is_empty() => command.clone(),
-        _ => DEFAULT_COMPOSE_COMMAND.map(str::to_owned).to_vec(),
+        Some(command) if command.is_empty() || command[0].is_empty() => {
+            return Err(teardown_error(
+                entry,
+                "the recorded Compose command is empty",
+            ));
+        }
+        Some(command) => command.clone(),
+        None => DEFAULT_COMPOSE_COMMAND.map(str::to_owned).to_vec(),
     };
     let mut command = Command::new(&compose[0]);
     command
@@ -154,67 +224,43 @@ pub(crate) fn teardown_command(entry: &StackEntry) -> Option<Command> {
         ])
         .current_dir(TEARDOWN_DIR)
         .stdin(Stdio::null());
-    for (key, _) in std::env::vars_os() {
-        if key
-            .to_str()
-            .is_some_and(|key| key.starts_with(COMPOSE_VARIABLE_PREFIX))
-        {
-            command.env_remove(key);
-        }
+    for key in compose_variables(inherited) {
+        command.env_remove(key);
     }
-    Some(command)
+    Ok(command)
 }
 
 pub fn remove_compose_project(entry: &StackEntry) -> Result<(), Error> {
-    let Some(mut command) = teardown_command(entry) else {
+    if !uses_compose(entry) {
         return Ok(());
-    };
-    let project = entry.compose_project.clone();
-    let expected = StackEntry::compose_project_for(&entry.id);
-    if project != expected {
-        return Err(Error::Compose {
-            project,
-            message: format!(
-                "refusing to remove it, because stack {} owns only the project `{expected}`",
-                entry.id
-            ),
-        });
     }
+    let mut command = teardown_command(entry, std::env::vars_os().map(|(key, _)| key))?;
     let shown = std::iter::once(command.get_program())
         .chain(command.get_args())
         .map(|word| word.to_string_lossy().into_owned())
         .collect::<Vec<_>>()
         .join(" ");
-    let output = command.output().map_err(|error| Error::Compose {
-        project: project.clone(),
-        message: format!("could not run `{shown}`: {error}"),
-    })?;
+    let output = command
+        .output()
+        .map_err(|error| teardown_error(entry, format!("could not run `{shown}`: {error}")))?;
     if output.status.success() {
         return Ok(());
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let mut tail: Vec<&str> = stderr
-        .lines()
-        .rev()
-        .filter(|line| !line.trim().is_empty())
-        .take(STDERR_TAIL_LINES)
-        .collect();
-    tail.reverse();
-    Err(Error::Compose {
-        project,
-        message: format!(
-            "`{shown}` {}{}{}",
+    let tail = output_tail(&output);
+    Err(teardown_error(
+        entry,
+        format!(
+            "`{shown}` {}{}{tail}",
             crate::process::describe_exit(output.status),
             if tail.is_empty() { "" } else { ":\n" },
-            tail.join("\n")
         ),
-    })
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
-    use std::ffi::OsStr;
+    use std::ffi::{OsStr, OsString};
     use std::path::Path;
 
     use stako_manifest::{Check, Manifest, Platform, ResolvedStack, StackFacts};
@@ -228,15 +274,13 @@ version: 1
 name: shop
 compose:
   file: [docker/compose.yml, docker/compose.override.yml]
-  command: podman compose
+  command: compose-wrapper --context dev
 env:
   DB_PORT: "{{ db.port }}"
 services:
   db:
     compose: postgres
     port: 5432
-    env:
-      ONLY_DB: "yes"
     stop: { timeout: 1500ms }
     health:
       cmd: docker compose exec -T postgres pg_isready
@@ -247,6 +291,8 @@ services:
     compose: postgres
   app:
     run: sleep 100
+    env:
+      ONLY_APP: "yes"
 "#;
 
     fn resolve(yaml: &str) -> ResolvedStack {
@@ -277,27 +323,36 @@ services:
         words.iter().map(|word| (*word).to_owned()).collect()
     }
 
-    fn base() -> Vec<String> {
-        strings(&[
-            "podman",
-            "compose",
+    fn with_base(words: &[&str]) -> Vec<String> {
+        let mut argv = strings(&[
+            "compose-wrapper",
+            "--context",
+            "dev",
             "-p",
             "stako-ab12cd34",
             "-f",
             "/work/shop/docker/compose.yml",
             "-f",
             "/work/shop/docker/compose.override.yml",
-        ])
-    }
-
-    fn with_base(words: &[&str]) -> Vec<String> {
-        let mut argv = base();
+        ]);
         argv.extend(strings(words));
         argv
     }
 
+    fn assert_stack_command(command: &LaunchCommand, stack: &ResolvedStack) {
+        assert_eq!(command.cwd, Path::new("/work/shop/docker"));
+        assert_eq!(command.env, stack.client_env);
+        assert_eq!(command.env["DB_PORT"], "20001");
+        assert_eq!(command.env["COMPOSE_PROJECT_NAME"], "stako-ab12cd34");
+        assert_eq!(
+            command.env["COMPOSE_FILE"],
+            "/work/shop/docker/compose.yml:/work/shop/docker/compose.override.yml"
+        );
+        assert!(!command.env.contains_key("ONLY_APP"));
+    }
+
     #[test]
-    fn prepare_creates_every_compose_service_once_with_the_stack_environment() {
+    fn prepare_creates_only_the_given_compose_services_once_each() {
         let stack = resolve(MANIFEST);
         let services: Vec<(&str, &ResolvedService)> = ["cache", "db", "replica"]
             .into_iter()
@@ -305,13 +360,11 @@ services:
             .collect();
         let commands = driver(&stack).prepare(&services).unwrap();
         assert_eq!(commands.len(), 1);
-        let create = &commands[0];
-        assert_eq!(create.argv, with_base(&["create", "redis", "postgres"]));
-        assert_eq!(create.cwd, Path::new("/work/shop/docker"));
-        assert_eq!(create.env, stack.client_env);
-        assert_eq!(create.env["DB_PORT"], "20001");
-        assert_eq!(create.env["COMPOSE_PROJECT_NAME"], "stako-ab12cd34");
-        assert!(!create.env.contains_key("ONLY_DB"));
+        assert_eq!(
+            commands[0].argv,
+            with_base(&["up", "--no-start", "--no-deps", "redis", "postgres"])
+        );
+        assert_stack_command(&commands[0], &stack);
     }
 
     #[test]
@@ -333,10 +386,9 @@ services:
     }
 
     #[test]
-    fn launch_runs_the_service_attached_with_its_own_environment() {
+    fn launch_runs_the_service_attached_with_the_stack_environment() {
         let stack = resolve(MANIFEST);
-        let service = &stack.services["db"];
-        let launch = driver(&stack).launch("db", service).unwrap();
+        let launch = driver(&stack).launch("db", &stack.services["db"]).unwrap();
         assert_eq!(
             launch.argv,
             with_base(&[
@@ -349,10 +401,7 @@ services:
                 "postgres",
             ])
         );
-        assert_eq!(launch.cwd, Path::new("/work/shop/docker"));
-        assert_eq!(launch.env, service.env);
-        assert_eq!(launch.env["ONLY_DB"], "yes");
-        assert_eq!(launch.env["DB_PORT"], "20001");
+        assert_stack_command(&launch, &stack);
     }
 
     #[test]
@@ -369,13 +418,11 @@ services:
     fn stop_runs_compose_stop_with_the_timeout_rounded_up_to_seconds() {
         let stack = resolve(MANIFEST);
         let compose = driver(&stack);
-        let service = &stack.services["db"];
-        let StopAction::Command(stop) = compose.stop("db", service) else {
+        let StopAction::Command(stop) = compose.stop("db", &stack.services["db"]) else {
             panic!("expected a stop command");
         };
         assert_eq!(stop.argv, with_base(&["stop", "-t", "2", "postgres"]));
-        assert_eq!(stop.cwd, Path::new("/work/shop/docker"));
-        assert_eq!(stop.env, service.env);
+        assert_stack_command(&stop, &stack);
 
         let StopAction::Command(stop) = compose.stop("cache", &stack.services["cache"]) else {
             panic!("expected a stop command");
@@ -393,7 +440,7 @@ services:
 
     #[test]
     fn the_default_command_is_docker_compose() {
-        let stack = resolve(&MANIFEST.replace("  command: podman compose\n", ""));
+        let stack = resolve(&MANIFEST.replace("  command: compose-wrapper --context dev\n", ""));
         let launch = driver(&stack)
             .launch("cache", &stack.services["cache"])
             .unwrap();
@@ -404,6 +451,41 @@ services:
     }
 
     #[test]
+    fn commands_are_refused_without_a_command_project_or_file() {
+        let stack = resolve(MANIFEST);
+        let compose = stack.compose.clone().unwrap();
+        let broken = [
+            ResolvedCompose {
+                command: Vec::new(),
+                ..compose.clone()
+            },
+            ResolvedCompose {
+                project: String::new(),
+                ..compose.clone()
+            },
+            ResolvedCompose {
+                files: Vec::new(),
+                ..compose.clone()
+            },
+            ResolvedCompose {
+                files: vec![String::new()],
+                ..compose
+            },
+        ];
+        for compose in broken {
+            let driver = ComposeDriver::new(&compose, &stack.client_env);
+            let db = &stack.services["db"];
+            assert!(driver.launch("db", db).is_err(), "{compose:?}");
+            assert!(driver.prepare(&[("db", db)]).is_err(), "{compose:?}");
+            assert_eq!(
+                driver.stop("db", db),
+                StopAction::Signal(db.stop.signal),
+                "{compose:?}"
+            );
+        }
+    }
+
+    #[test]
     fn drivers_use_the_compose_driver_for_compose_services() {
         let stack = resolve(MANIFEST);
         let drivers = Drivers::for_stack(&stack);
@@ -411,29 +493,51 @@ services:
         assert_eq!(db.name(), "compose");
         assert_eq!(
             db.launch("db", &stack.services["db"]).unwrap().argv[0],
-            "podman"
+            "compose-wrapper"
         );
         assert_eq!(drivers.for_service(&stack.services["app"]).name(), "run");
     }
 
     #[test]
-    fn health_checks_and_services_get_the_compose_project_and_files() {
+    fn health_checks_of_compose_services_reach_the_stack_project() {
         let stack = resolve(MANIFEST);
-        for name in ["db", "cache", "app"] {
-            let env = &stack.services[name].env;
-            assert_eq!(env["COMPOSE_PROJECT_NAME"], "stako-ab12cd34", "{name}");
-            assert_eq!(
-                env["COMPOSE_FILE"],
-                "/work/shop/docker/compose.yml:/work/shop/docker/compose.override.yml",
-                "{name}"
-            );
-        }
-        let health = stack.services["db"].health.as_ref().unwrap();
-        let Check::Cmd { argv, cwd } = &health.check else {
+        let db = &stack.services["db"];
+        let launch = driver(&stack).launch("db", db).unwrap();
+        assert_eq!(launch.env["COMPOSE_PROJECT_NAME"], "stako-ab12cd34");
+        assert_eq!(
+            launch.env["COMPOSE_FILE"],
+            "/work/shop/docker/compose.yml:/work/shop/docker/compose.override.yml"
+        );
+        let Check::Cmd { argv, cwd } = &db.health.as_ref().unwrap().check else {
             panic!("expected a cmd check");
         };
         assert_eq!(argv[..3], strings(&["docker", "compose", "exec"]));
         assert_eq!(cwd, "/work/shop");
+        let app = &stack.services["app"].env;
+        assert_eq!(app["COMPOSE_PROJECT_NAME"], "stako-ab12cd34");
+        assert_eq!(app["COMPOSE_FILE"], launch.env["COMPOSE_FILE"]);
+    }
+
+    #[test]
+    fn only_compose_variables_are_picked_from_the_inherited_environment() {
+        let keys = [
+            "COMPOSE_PROFILES",
+            "PATH",
+            "COMPOSE_ENV_FILES",
+            "DOCKER_HOST",
+            "COMPOSE_PATH_SEPARATOR",
+            "COMPOSE_PROFILES",
+            "MY_COMPOSE_FILE",
+        ]
+        .map(OsString::from);
+        assert_eq!(
+            compose_variables(keys),
+            [
+                "COMPOSE_ENV_FILES",
+                "COMPOSE_PATH_SEPARATOR",
+                "COMPOSE_PROFILES"
+            ]
+        );
     }
 
     fn entry(source_dir: &str, files: Vec<String>, command: Option<Vec<String>>) -> StackEntry {
@@ -462,6 +566,10 @@ services:
             .collect()
     }
 
+    fn teardown(entry: &StackEntry) -> Command {
+        teardown_command(entry, Vec::new()).unwrap()
+    }
+
     fn assert_teardown(command: &Command, compose: &[&str]) {
         let mut expected = strings(compose);
         expected.extend(strings(&[
@@ -476,6 +584,10 @@ services:
         assert!(Path::new(TEARDOWN_DIR).is_dir());
     }
 
+    fn wrapper() -> Option<Vec<String>> {
+        Some(strings(&["compose-wrapper", "--context", "dev"]))
+    }
+
     #[test]
     fn teardown_runs_down_by_project_name_from_a_directory_that_exists() {
         let source = tempfile::tempdir().unwrap();
@@ -484,65 +596,103 @@ services:
         let present = entry(
             source.path().to_str().unwrap(),
             vec![file.to_string_lossy().into_owned()],
-            Some(strings(&["podman", "compose"])),
+            wrapper(),
         );
-        let command = teardown_command(&present).unwrap();
-        assert_teardown(&command, &["podman", "compose"]);
+        let command = teardown(&present);
+        assert_teardown(&command, &["compose-wrapper", "--context", "dev"]);
         assert!(!arguments(&command).contains(&"-f".to_owned()));
 
         let gone = entry(
             "/no/such/source",
             vec!["/no/such/source/docker-compose.yml".to_owned()],
-            Some(strings(&["podman", "compose"])),
+            wrapper(),
         );
-        assert_teardown(&teardown_command(&gone).unwrap(), &["podman", "compose"]);
+        assert_teardown(&teardown(&gone), &["compose-wrapper", "--context", "dev"]);
     }
 
     #[test]
-    fn teardown_ignores_inherited_compose_variables() {
-        let command = teardown_command(&entry(
-            "/no/such/source",
-            Vec::new(),
-            Some(strings(&["docker", "compose"])),
-        ))
-        .unwrap();
-        let removed: Vec<&OsStr> = command
+    fn teardown_drops_inherited_compose_variables() {
+        let inherited = [
+            "COMPOSE_FILE",
+            "COMPOSE_PROJECT_NAME",
+            "COMPOSE_PROFILES",
+            "COMPOSE_ENV_FILES",
+            "PATH",
+            "DOCKER_HOST",
+        ]
+        .map(OsString::from);
+        let command =
+            teardown_command(&entry("/no/such/source", Vec::new(), wrapper()), inherited).unwrap();
+        let mut removed: Vec<&OsStr> = command
             .get_envs()
             .filter(|(_, value)| value.is_none())
             .map(|(key, _)| key)
             .collect();
-        for (key, _) in std::env::vars_os() {
-            if key.to_string_lossy().starts_with("COMPOSE_") {
-                assert!(removed.contains(&key.as_os_str()), "{key:?} is inherited");
-            }
-        }
+        removed.sort();
+        assert_eq!(
+            removed,
+            [
+                "COMPOSE_ENV_FILES",
+                "COMPOSE_FILE",
+                "COMPOSE_PROFILES",
+                "COMPOSE_PROJECT_NAME"
+            ]
+            .map(OsStr::new)
+        );
         assert!(command.get_envs().all(|(_, value)| value.is_none()));
     }
 
     #[test]
     fn teardown_defaults_to_docker_compose_when_only_files_were_recorded() {
-        let command = teardown_command(&entry(
+        let command = teardown(&entry(
             "/no/such/source",
             vec!["/no/such/source/docker-compose.yml".to_owned()],
             None,
-        ))
-        .unwrap();
+        ));
         assert_teardown(&command, &["docker", "compose"]);
     }
 
     #[test]
     fn a_stack_without_compose_has_nothing_to_tear_down() {
-        let plain = entry("/no/such/source", Vec::new(), None);
-        assert!(teardown_command(&plain).is_none());
-        assert!(remove_compose_project(&plain).is_ok());
+        let mut plain = entry("/no/such/source", Vec::new(), None);
+        remove_compose_project(&plain).unwrap();
+        plain.compose_project = String::new();
+        remove_compose_project(&plain).unwrap();
+    }
+
+    fn refused(entry: &StackEntry, fragment: &str) {
+        let error = remove_compose_project(entry).unwrap_err().to_string();
+        assert!(error.contains(fragment), "{error}");
     }
 
     #[test]
     fn teardown_refuses_a_project_the_stack_does_not_own() {
         let mut foreign = entry("/no/such/source", Vec::new(), Some(strings(&["true"])));
         foreign.compose_project = "someone-else".to_owned();
-        let error = remove_compose_project(&foreign).unwrap_err().to_string();
-        assert!(error.contains("refusing"), "{error}");
+        refused(&foreign, "owns only the project `stako-ab12cd34`");
+    }
+
+    #[test]
+    fn teardown_refuses_an_empty_project_of_a_compose_stack() {
+        let mut empty = entry("/no/such/source", Vec::new(), Some(strings(&["true"])));
+        empty.compose_project = String::new();
+        refused(&empty, "owns only the project");
+    }
+
+    #[test]
+    fn teardown_refuses_an_invalid_stack_id() {
+        let mut invalid = entry("/no/such/source", Vec::new(), Some(strings(&["true"])));
+        invalid.id = String::new();
+        invalid.compose_project = "stako-".to_owned();
+        refused(&invalid, "not a valid stack id");
+    }
+
+    #[test]
+    fn teardown_refuses_an_empty_compose_command() {
+        for command in [Vec::new(), strings(&[""])] {
+            let empty = entry("/no/such/source", Vec::new(), Some(command));
+            refused(&empty, "the recorded Compose command is empty");
+        }
     }
 
     #[test]
@@ -564,14 +714,30 @@ services:
     }
 
     #[test]
+    fn teardown_reports_stdout_when_stderr_is_empty() {
+        let failing = entry(
+            "/no/such/source",
+            Vec::new(),
+            Some(strings(&[
+                "sh",
+                "-c",
+                "echo 'told on stdout'; exit 4",
+                "sh",
+            ])),
+        );
+        let error = remove_compose_project(&failing).unwrap_err().to_string();
+        assert!(error.contains("exited with status 4"), "{error}");
+        assert!(error.contains("told on stdout"), "{error}");
+    }
+
+    #[test]
     fn teardown_reports_a_missing_compose_command() {
         let missing = entry(
             "/no/such/source",
             Vec::new(),
             Some(strings(&["stako-no-such-compose-command"])),
         );
-        let error = remove_compose_project(&missing).unwrap_err().to_string();
-        assert!(error.contains("could not run"), "{error}");
+        refused(&missing, "could not run");
     }
 
     #[test]

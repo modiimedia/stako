@@ -40,9 +40,11 @@ pub(crate) fn signal_group(pgid: i32, signal: libc::c_int) -> io::Result<()> {
 
 pub(crate) fn command(launch: &LaunchCommand, piped: bool) -> Command {
     let mut command = Command::new(&launch.argv[0]);
+    command.args(&launch.argv[1..]).current_dir(&launch.cwd);
+    for key in &launch.env_remove {
+        command.env_remove(key);
+    }
     command
-        .args(&launch.argv[1..])
-        .current_dir(&launch.cwd)
         .envs(&launch.env)
         .stdin(Stdio::null())
         .process_group(0)

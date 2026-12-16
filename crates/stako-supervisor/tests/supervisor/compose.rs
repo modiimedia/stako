@@ -9,8 +9,7 @@ use stako_state::{
     try_lock_supervisor,
 };
 use stako_supervisor::{
-    ServiceState, StackFile, TEARDOWN_DIR, remove_compose_project, spawn_supervisor,
-    stop_leftover_processes,
+    ServiceState, StackFile, remove_compose_project, spawn_supervisor, stop_leftover_processes,
 };
 
 use crate::support::{Fixture, Stack, eventually};
@@ -127,19 +126,13 @@ fn psql(project: &str, sql: &str) -> Vec<String> {
     ])
 }
 
-struct ProjectGuard(String);
+struct ProjectGuard(StackEntry);
 
 impl Drop for ProjectGuard {
     fn drop(&mut self) {
-        let _ = Command::new("docker")
-            .args(["compose", "-p", &self.0, "down", "-v", "--remove-orphans"])
-            .env_remove("COMPOSE_FILE")
-            .env_remove("COMPOSE_PROJECT_NAME")
-            .current_dir(TEARDOWN_DIR)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        if let Err(error) = remove_compose_project(&self.0) {
+            eprintln!("cleaning up after the test failed; remove the project by hand: {error}");
+        }
     }
 }
 
@@ -159,7 +152,9 @@ impl ComposeStack {
         self.stack
             .supervisor_log()
             .lines()
-            .filter(|line| line.contains("compose driver: running") && line.contains(" create "))
+            .filter(|line| {
+                line.contains("compose driver: running") && line.contains(" up --no-start ")
+            })
             .map(str::to_owned)
             .collect()
     }
@@ -195,6 +190,10 @@ impl ComposeFixture {
     }
 
     fn launch(&self, name: &str, profile: &str) -> ComposeStack {
+        self.launch_with(name, profile, true)
+    }
+
+    fn launch_with(&self, name: &str, profile: &str, wait: bool) -> ComposeStack {
         let source = self.copy_example(name);
         let manifest_path = source.join("stako.yaml");
         let manifest = Manifest::load(&manifest_path).unwrap_or_else(|error| panic!("{error}"));
@@ -223,7 +222,7 @@ impl ComposeFixture {
         )
         .unwrap();
         let entry = created.entry.clone();
-        let guard = ProjectGuard(entry.compose_project.clone());
+        let guard = ProjectGuard(entry.clone());
         let facts = StackFacts {
             name: entry.name.clone(),
             id: entry.id.clone(),
@@ -256,7 +255,7 @@ impl ComposeFixture {
             startup: Some(process.startup),
             events: Vec::new(),
         };
-        if let Err(error) = stack.wait_ready() {
+        if wait && let Err(error) = stack.wait_ready() {
             let logs: String = ["postgres", "redis", "migrate"]
                 .iter()
                 .map(|service| format!("{service}.log:\n{}\n", stack.service_log(service)))
@@ -329,14 +328,18 @@ fn two_stacks_run_postgres_side_by_side_without_sharing_data() {
 }
 
 #[test]
-fn compose_create_runs_once_per_start_for_all_compose_services() {
-    require_docker!("compose_create_runs_once_per_start_for_all_compose_services");
+fn compose_services_are_created_once_per_start() {
+    require_docker!("compose_services_are_created_once_per_start");
     let fixture = ComposeFixture::new(pool(25000));
     let stack = fixture.launch("create", "test");
 
     let runs = stack.create_runs();
     assert_eq!(runs.len(), 1, "{runs:?}");
-    assert!(runs[0].ends_with(" create postgres redis`"), "{}", runs[0]);
+    assert!(
+        runs[0].ends_with(" up --no-start --no-deps postgres redis`"),
+        "{}",
+        runs[0]
+    );
 
     let mut client = stack.stack.client();
     client.stop(&["redis".to_owned()]).unwrap();
@@ -363,7 +366,11 @@ fn compose_create_runs_once_per_start_for_all_compose_services() {
         .unwrap();
     let runs = stack.create_runs();
     assert_eq!(runs.len(), 2, "{runs:?}");
-    assert!(runs[1].ends_with(" create postgres redis`"), "{}", runs[1]);
+    assert!(
+        runs[1].ends_with(" up --no-start --no-deps postgres redis`"),
+        "{}",
+        runs[1]
+    );
     running_container(stack.project(), "redis");
     running_container(stack.project(), "postgres");
 }
@@ -418,4 +425,56 @@ fn a_crashed_stack_with_a_deleted_source_directory_is_fully_removed() {
 
     remove_compose_project(&entry).unwrap();
     drop(lock);
+}
+
+#[test]
+fn a_stop_during_startup_leaves_no_container_running() {
+    require_docker!("a_stop_during_startup_leaves_no_container_running");
+    let fixture = ComposeFixture::new(pool(27000));
+    let stack = fixture.launch_with("early", "test", false);
+    let mut client = None;
+    assert!(
+        eventually(Duration::from_secs(60), || {
+            let Ok(mut connected) =
+                stako_supervisor::Client::connect(&stack.stack.paths, &stack.stack.id)
+            else {
+                return false;
+            };
+            let started = connected
+                .status()
+                .ok()
+                .and_then(|status| {
+                    status
+                        .services
+                        .into_iter()
+                        .find(|service| service.name == "postgres")
+                })
+                .is_some_and(|postgres| postgres.pid.is_some());
+            if started {
+                client = Some(connected);
+            }
+            started
+        }),
+        "postgres never got a process"
+    );
+    let mut client = client.unwrap();
+    let began = std::time::Instant::now();
+    client.stop(&["postgres".to_owned()]).unwrap();
+    let took = began.elapsed();
+    assert_eq!(stack.stack.service("postgres").state, ServiceState::Stopped);
+    let postgres_filter = format!("label={SERVICE_LABEL}=postgres");
+    assert!(
+        eventually(Duration::from_secs(5), || containers(
+            stack.project(),
+            &["--filter", &postgres_filter, "--filter", "status=running"]
+        )
+        .is_empty()),
+        "a postgres container is still running after the stop\n{}",
+        stack.stack.service_log("postgres")
+    );
+    assert!(
+        took < Duration::from_secs(15),
+        "stopping took {took:?}\n{}",
+        stack.stack.service_log("postgres")
+    );
 }

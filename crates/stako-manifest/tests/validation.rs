@@ -263,6 +263,25 @@ fn compose_services_cannot_set_host_process_fields() {
 }
 
 #[test]
+fn compose_services_cannot_set_their_own_env() {
+    let yaml = "version: 1\nname: x\ncompose:\n  file: c.yml\nenv:\n  SHARED: one\nservices:\n  db:\n    compose: db\n    env:\n      DB_PORT: \"5432\"\n    platform:\n      macos:\n        env:\n          ONLY_MAC: \"1\"\n";
+    for path in ["services.db.env", "services.db.platform.macos.env"] {
+        assert_problem(
+            yaml,
+            path,
+            "Compose services take their variables from the top-level `env`",
+        );
+    }
+}
+
+#[test]
+fn compose_services_take_the_top_level_env() {
+    valid(
+        "version: 1\nname: x\ncompose:\n  file: c.yml\nenv:\n  DB_PORT: \"{{ db.port }}\"\nservices:\n  db:\n    compose: db\n    port: 5432\n",
+    );
+}
+
+#[test]
 fn compose_services_may_set_a_stop_timeout() {
     valid(
         "version: 1\nname: x\ncompose:\n  file: c.yml\nservices:\n  db:\n    compose: db\n    stop:\n      timeout: 30s\n",

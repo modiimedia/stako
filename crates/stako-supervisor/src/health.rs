@@ -50,7 +50,7 @@ impl LogMatcher {
 
 pub(crate) async fn wait_healthy(
     health: &Health,
-    env: &BTreeMap<String, String>,
+    launch: &LaunchCommand,
     deadline: Instant,
     matched: Option<watch::Receiver<bool>>,
 ) -> Result<(), String> {
@@ -81,7 +81,7 @@ pub(crate) async fn wait_healthy(
             return Err(format!("{}: {last_failure}", timed_out()));
         }
         let budget = limit.min(deadline - started);
-        match attempt(&health.check, env, budget).await {
+        match attempt(&health.check, launch, budget).await {
             Ok(()) => return Ok(()),
             Err(reason) => last_failure = reason,
         }
@@ -97,11 +97,7 @@ fn too_slow(budget: Duration) -> String {
     )
 }
 
-async fn attempt(
-    check: &Check,
-    env: &BTreeMap<String, String>,
-    budget: Duration,
-) -> Result<(), String> {
+async fn attempt(check: &Check, launch: &LaunchCommand, budget: Duration) -> Result<(), String> {
     match check {
         Check::Http {
             url,
@@ -120,7 +116,7 @@ async fn attempt(
             .unwrap_or_else(|_| Err(std::io::Error::other(too_slow(budget))))
             .map(drop)
             .map_err(|error| format!("could not connect to 127.0.0.1:{port}: {error}")),
-        Check::Cmd { argv, cwd } => cmd_attempt(argv, cwd, env, budget).await,
+        Check::Cmd { argv, cwd } => cmd_attempt(argv, cwd, launch, budget).await,
         Check::Log { .. } => Err("`log` checks don't make attempts".to_owned()),
     }
 }
@@ -128,14 +124,15 @@ async fn attempt(
 async fn cmd_attempt(
     argv: &[String],
     cwd: &str,
-    env: &BTreeMap<String, String>,
+    service: &LaunchCommand,
     budget: Duration,
 ) -> Result<(), String> {
     let shown = argv.first().cloned().unwrap_or_default();
     let launch = LaunchCommand {
         argv: argv.to_vec(),
         cwd: PathBuf::from(cwd),
-        env: env.clone(),
+        env: service.env.clone(),
+        env_remove: service.env_remove.clone(),
     };
     let mut child = process::spawn(&launch, false)
         .map_err(|error| format!("could not run `{shown}`: {error}"))?;

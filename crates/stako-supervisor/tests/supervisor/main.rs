@@ -1,4 +1,5 @@
 mod compose;
+mod compose_commands;
 mod concurrency;
 mod crash;
 mod health;

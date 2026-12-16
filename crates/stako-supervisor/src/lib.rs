@@ -15,8 +15,8 @@ mod supervisor;
 pub use cleanup::{KILL_WAIT, LeftoverCleanup, stop_leftover_processes};
 pub use client::{Client, ClientError, LogFollower};
 pub use drivers::{
-    ComposeDriver, DEFAULT_COMPOSE_COMMAND, DriverError, Drivers, LaunchCommand, RunDriver,
-    ServiceDriver, StopAction, TEARDOWN_DIR, remove_compose_project,
+    COMPOSE_VARIABLE_PREFIX, ComposeDriver, DEFAULT_COMPOSE_COMMAND, DriverError, Drivers,
+    LaunchCommand, RunDriver, ServiceDriver, StopAction, TEARDOWN_DIR, remove_compose_project,
 };
 pub use error::{Error, Result};
 pub use health::{MIN_ATTEMPT_LIMIT, attempt_limit};
@@ -35,4 +35,6 @@ pub use startup::{
     LOCK_FD, STARTUP_FD, StartupError, StartupReader, SupervisorProcess, spawn_supervisor,
 };
 pub use supervise::{SuperviseArgs, supervise};
-pub use supervisor::{COMMAND_STOP_GRACE, MAX_BACKOFF, MAX_LOG_LINE, MIN_BACKOFF};
+pub use supervisor::{
+    COMMAND_STOP_GRACE, MAX_BACKOFF, MAX_LOG_LINE, MIN_BACKOFF, STOP_COMMAND_DRAIN,
+};
