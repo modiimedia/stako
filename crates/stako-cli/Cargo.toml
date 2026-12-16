@@ -1,0 +1,15 @@
+[package]
+name = "stako-cli"
+description = "Run many isolated copies of a dev stack on one machine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "stako"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
