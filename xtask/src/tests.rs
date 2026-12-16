@@ -150,7 +150,7 @@ enum Format {
 fn rust_schema_doc_comments_are_allowed_with_any_path() {
     let src = r##"
 /// A manifest.
-#[derive(Debug, schemars::JsonSchema)]
+#[derive(Debug, arri::Arri)]
 pub struct Manifest {
     /// Schema version.
     pub version: u32,
@@ -161,7 +161,7 @@ pub struct Manifest {
 struct Cli {}
 
 /// Imported.
-#[derive(JsonSchema)]
+#[derive(Arri)]
 enum Kind {
     /// A service.
     Service,

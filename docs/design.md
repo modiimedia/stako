@@ -250,11 +250,18 @@ Every command that prints information takes `--json`. Progress messages go to st
 
 **Rust**, for these reasons:
 - The people most likely to contribute first already write it.
-- serde and schemars turn the manifest types into a JSON Schema for free.
+- [arri](https://github.com/modiimedia/arri) derives encoding, decoding and type definitions for every type stako reads or writes, without serde.
 - tokio covers processes, timers and sockets; `nix` covers signals and process groups.
 - It builds to a single binary for macOS and Linux.
 
-Expected crates: `clap`, `serde`, a maintained YAML library (`serde_yaml` is unmaintained; W1 picks one and records it here), `schemars`, `tokio`, `nix`, `fs4` (file locks), a small HTTP client for health checks, `regex`, `tracing`.
+Serialization uses **arri** (`#[derive(Arri)]`) instead of serde and schemars:
+- JSON (`registry.json`, `processes.json`, the resolved stack, the supervisor's socket protocol, every `--json` output) is arri's JSON format. Types reading stako's own files are `#[arri(strict)]`.
+- `stako.yaml` is parsed with saphyr into a YAML tree that keeps line numbers, and decoded through an arri `Decoder` over that tree, so a decode error's field path maps back to a line. Shorthand forms (`port`/`ports`, `after` as list or map, `http` as path or object, commands as string or list) are hand-written `Decode` impls. Unknown keys are collected by a separate pass, so every one is reported at once.
+- `config.toml` is parsed with a TOML library and decoded from the resulting `arri::Value`.
+- `stako schema` prints JSON Schema for editors, produced by converting the manifest's arri type definition and then adding the shorthand alternatives that type definitions can't express. The converter is generic and is meant to move into arri later.
+- Types arri doesn't implement (`PathBuf`, `Duration`) are stored as strings or newtypes with their own impls.
+
+Expected crates: `clap`, `arri`, `saphyr`, a TOML parser, `tokio`, `nix`, `fs4` (file locks), a small HTTP client for health checks, `regex`, `tracing`.
 
 ### Repository layout
 
@@ -281,7 +288,7 @@ Source files contain no comments. The reason behind code goes in a name, a type,
 It checks Rust, TOML, YAML and shell files, and skips Markdown and SQL. Allowed:
 
 - shebangs;
-- Rust doc comments that become user-facing text: on types deriving clap's `Parser`, `Args`, `Subcommand` or `ValueEnum`, or `schemars::JsonSchema`, and on their fields and variants. These are the CLI's `--help` and the manifest schema's descriptions;
+- Rust doc comments that become user-facing text: on types deriving clap's `Parser`, `Args`, `Subcommand` or `ValueEnum`, or `arri::Arri`, and on their fields and variants. These are the CLI's `--help` and the descriptions in stako's schemas;
 - one comment directly after a `stako-allow-comment` marker, for a person's deliberate choice. Agents don't add the marker to keep their own comments.
 
 Text that only looks like a comment, such as `#` or `//` inside a string or a heredoc, isn't one.
@@ -360,7 +367,8 @@ Candidates, ordered by how much they'll matter once v0.1 is in use. We'll reorde
 
 | Date | Decision | Why |
 |---|---|---|
-| 2026-12-16 | Rust | Contributors already know it; serde and schemars give a JSON Schema for free; single binary for both platforms. |
+| 2026-12-16 | Rust | Contributors already know it; single binary for both platforms. |
+| 2026-12-16 | arri instead of serde and schemars | The project is also a first user of arri. Editors still get JSON Schema, converted from arri type definitions. |
 | 2026-12-16 | stako runs its own supervisor instead of wrapping another process manager | Knowing exactly which processes belong to a stack is what makes status, cleanup and pinning reliable. |
 | 2026-12-16 | Stacks get different ports on the host, not separate network namespaces | Network namespaces don't exist on macOS, and both platforms must behave the same. |
 | 2026-12-16 | Ports are leased from a machine-wide pool, not derived from a hash | Hashing collides; leasing never does. |

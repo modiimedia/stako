@@ -34,7 +34,7 @@ Source files contain no comments. Put the reason behind code in a name, a type, 
 Allowed:
 
 - a shebang on the first line;
-- Rust doc comments on types that derive clap's `Parser`, `Args`, `Subcommand` or `ValueEnum`, or `schemars::JsonSchema`, and on their fields and variants, because they become `--help` text and schema descriptions;
+- Rust doc comments on types that derive clap's `Parser`, `Args`, `Subcommand` or `ValueEnum`, or `arri::Arri`, and on their fields and variants, because they become `--help` text and schema descriptions;
 - one comment directly after a comment containing `stako-allow-comment`, for a choice a person made on purpose.
 
 Never add the `stako-allow-comment` marker to keep comments you wrote.

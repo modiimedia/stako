@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use syn::visit::Visit;
 use syn::{Attribute, Fields, Meta, Path};
 
-const ALLOWED_DERIVES: [&str; 5] = ["Parser", "Args", "Subcommand", "ValueEnum", "JsonSchema"];
+const ALLOWED_DERIVES: [&str; 5] = ["Parser", "Args", "Subcommand", "ValueEnum", "Arri"];
 
 pub type LineColumn = (usize, usize);
 
