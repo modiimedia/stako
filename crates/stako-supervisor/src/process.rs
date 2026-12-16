@@ -56,7 +56,23 @@ pub(crate) fn command(launch: &LaunchCommand, piped: bool) -> Command {
 }
 
 pub(crate) fn spawn(launch: &LaunchCommand, piped: bool) -> io::Result<Child> {
+    if launch.argv.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the command is empty",
+        ));
+    }
     command(launch, piped).spawn()
+}
+
+pub(crate) struct GroupKiller(pub(crate) Option<i32>);
+
+impl Drop for GroupKiller {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.0 {
+            let _ = signal_group(pgid, libc::SIGKILL);
+        }
+    }
 }
 
 pub(crate) fn describe_exit(status: ExitStatus) -> String {

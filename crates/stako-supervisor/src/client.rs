@@ -6,8 +6,8 @@ use std::time::Duration;
 use stako_state::Paths;
 
 use crate::protocol::{
-    ErrorKind, ErrorReply, LogLine, PROTOCOL_VERSION, ProtocolError, Request, Response,
-    ServiceStatus, StackStatus, decode_message, encode_message,
+    ErrorKind, ErrorReply, LogLine, ProtocolError, Request, Response, ServiceStatus, StackStatus,
+    decode_message, encode_message,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -100,12 +100,6 @@ impl Client {
             return Err(ClientError::Disconnected);
         }
         match decode_message::<Response>(&line)? {
-            Response::Error(reply) if reply.kind == ErrorKind::VersionMismatch => {
-                Err(ClientError::VersionMismatch {
-                    supervisor: u64::from(PROTOCOL_VERSION),
-                    client: PROTOCOL_VERSION,
-                })
-            }
             Response::Error(reply) => Err(ClientError::Rejected(reply)),
             response => Ok(response),
         }

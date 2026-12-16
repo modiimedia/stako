@@ -22,6 +22,7 @@ use crate::startup::{LOCK_FD, STARTUP_FD, StartupWriter, take_inherited_fd};
 use crate::supervisor::{Diagnostics, Shared};
 
 const CONNECTION_DRAIN: Duration = Duration::from_secs(2);
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
 #[derive(Debug)]
 pub struct SuperviseArgs {
@@ -205,7 +206,10 @@ async fn run(
                 Ok((stream, _)) => {
                     connections.spawn(server::serve_connection(shared.clone(), stream));
                 }
-                Err(error) => shared.diagnostics.log(&format!("accepting a connection failed: {error}")),
+                Err(error) => {
+                    shared.diagnostics.log(&format!("accepting a connection failed: {error}"));
+                    tokio::time::sleep(ACCEPT_BACKOFF).await;
+                }
             },
             _ = terminate.recv() => begin_shutdown(&shared, "SIGTERM"),
             _ = interrupt.recv() => begin_shutdown(&shared, "SIGINT"),

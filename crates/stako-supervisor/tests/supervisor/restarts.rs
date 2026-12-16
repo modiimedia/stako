@@ -1,10 +1,10 @@
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use stako_state::StackState;
 use stako_supervisor::ServiceState;
 
-use crate::support::Fixture;
+use crate::support::{Fixture, eventually};
 
 #[test]
 fn crashed_services_restart_with_backoff() {
@@ -18,10 +18,25 @@ services:
     run: [sh, -c, "echo run >> runs; exit 1"]
 "#,
     );
+    let started = Instant::now();
     stack.ready();
-    thread::sleep(Duration::from_millis(4500));
-    let runs = fixture.read("runs").lines().count();
-    assert_eq!(runs, 3, "expected runs at about 0s, 1s and 3s");
+    assert!(
+        eventually(Duration::from_secs(10), || {
+            let api = stack.service("api");
+            api.restarts == 2 && api.state == ServiceState::Restarting
+        }),
+        "{:?}",
+        stack.service("api")
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(2500),
+        "the backoff was too short"
+    );
+    assert!(eventually(Duration::from_secs(2), || fixture
+        .read("runs")
+        .lines()
+        .count()
+        == 3));
     let api = stack.service("api");
     assert_eq!(api.restarts, 2);
     assert_eq!(api.last_exit.unwrap().code, Some(1));
@@ -50,5 +65,6 @@ services:
     assert_eq!(api.pid, None);
     thread::sleep(Duration::from_millis(1500));
     assert_eq!(fixture.read("runs").lines().count(), 1);
+    assert_eq!(stack.service("api").state, ServiceState::Exited);
     assert_eq!(stack.status().state, StackState::Degraded);
 }

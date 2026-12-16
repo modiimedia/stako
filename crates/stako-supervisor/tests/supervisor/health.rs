@@ -1,12 +1,11 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::net::TcpListener;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use stako_supervisor::{HealthState, ServiceState, StartupError};
 
-use crate::support::{Fixture, HttpServer, Reply, eventually, free_port, process_exists};
+use crate::support::{Fixture, HttpServer, Reply, ReservedPort, eventually, process_exists};
 
 fn http_manifest(health: &str) -> String {
     format!(
@@ -135,14 +134,13 @@ fn an_http_attempt_that_hangs_is_cut_off() {
 
 #[test]
 fn tcp_checks_wait_for_a_listener() {
-    let port = free_port();
+    let reserved = ReservedPort::new();
+    let port = reserved.port;
     let fixture = Fixture::new();
     let opener = thread::spawn(move || {
         thread::sleep(Duration::from_millis(700));
-        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
-        for stream in listener.incoming().take(5) {
-            drop(stream);
-        }
+        let listener = reserved.listen();
+        let _ = listener.accept();
     });
     let started = Instant::now();
     let mut stack = fixture.launch_with(
@@ -160,9 +158,7 @@ services:
     stack.ready();
     assert!(started.elapsed() >= Duration::from_millis(600));
     assert_eq!(stack.service("db").health, HealthState::Passed);
-    drop(stack);
-    let _ = std::net::TcpStream::connect(("127.0.0.1", port));
-    let _ = opener;
+    opener.join().unwrap();
 }
 
 #[test]
@@ -177,7 +173,7 @@ services:
   db:
     run: [sleep, "1000"]
     health:
-      cmd: [sh, -c, "if [ -f attempted ]; then exit 0; fi; touch attempted; echo $$ > attempt.pid; exec sleep 30"]
+      cmd: [sh, -c, "if [ -f attempted ]; then exit 0; fi; touch attempted; sleep 30 & echo $! > attempt-child.pid; echo $$ > attempt.pid; exec sleep 30"]
       interval: 100ms
       timeout: 20s
 "#,
@@ -188,12 +184,17 @@ services:
         elapsed >= Duration::from_millis(4500) && elapsed < Duration::from_secs(12),
         "{elapsed:?}"
     );
-    let pid: i32 = fs::read_to_string(fixture.file("attempt.pid"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    assert!(eventually(Duration::from_secs(2), || !process_exists(pid)));
+    for file in ["attempt.pid", "attempt-child.pid"] {
+        let pid: i32 = fs::read_to_string(fixture.file(file))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            eventually(Duration::from_secs(2), || !process_exists(pid)),
+            "process {pid} from {file} survived its attempt"
+        );
+    }
 }
 
 #[test]
@@ -220,6 +221,35 @@ services:
     assert_eq!(api.health, HealthState::Checking);
     assert!(api.pid.is_some());
     assert_eq!(stack.status().state, stako_state::StackState::Degraded);
+}
+
+#[test]
+fn backoff_before_the_first_ready_is_cut_off_by_the_health_timeout() {
+    let fixture = Fixture::new();
+    let started = Instant::now();
+    let mut stack = fixture.launch(
+        r#"
+version: 1
+name: crashloop
+services:
+  api:
+    run: [sh, -c, "echo run >> runs; exit 1"]
+    health: { log: never-printed, timeout: 2500ms }
+"#,
+    );
+    let error = stack.wait_ready().unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(
+        error.to_string().contains("did not pass within 2s 500ms"),
+        "{error}"
+    );
+    assert!(elapsed < Duration::from_millis(4500), "{elapsed:?}");
+    let api = stack.service("api");
+    assert_eq!(api.state, ServiceState::Failed);
+    assert_eq!(api.health, HealthState::Failed);
+    thread::sleep(Duration::from_millis(1500));
+    assert!(fixture.read("runs").lines().count() <= 3);
+    assert_eq!(stack.service("api").state, ServiceState::Failed);
 }
 
 #[test]

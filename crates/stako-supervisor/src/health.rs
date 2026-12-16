@@ -10,10 +10,12 @@ use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::drivers::LaunchCommand;
-use crate::process;
+use crate::process::{self, GroupKiller};
 
 pub const MIN_ATTEMPT_LIMIT: Duration = Duration::from_secs(5);
-const MAX_STATUS_LINE: usize = 8 * 1024;
+const MAX_RESPONSE_HEAD: usize = 64 * 1024;
+const MAX_DRAIN: usize = 64 * 1024;
+const DRAIN_TIME: Duration = Duration::from_secs(1);
 
 pub fn attempt_limit(interval: Duration) -> Duration {
     interval.max(MIN_ATTEMPT_LIMIT)
@@ -79,25 +81,26 @@ pub(crate) async fn wait_healthy(
             return Err(format!("{}: {last_failure}", timed_out()));
         }
         let budget = limit.min(deadline - started);
-        match timeout(budget, attempt(&health.check, env, limit)).await {
-            Ok(Ok(())) => return Ok(()),
-            Ok(Err(reason)) => last_failure = reason,
-            Err(_) => {
-                last_failure = format!(
-                    "the last attempt took longer than {}",
-                    humantime::format_duration(budget)
-                )
-            }
+        match attempt(&health.check, env, budget).await {
+            Ok(()) => return Ok(()),
+            Err(reason) => last_failure = reason,
         }
         let next = (started + health.interval()).min(deadline);
         sleep_until(next).await;
     }
 }
 
+fn too_slow(budget: Duration) -> String {
+    format!(
+        "the attempt took longer than {} and was cut off",
+        humantime::format_duration(budget)
+    )
+}
+
 async fn attempt(
     check: &Check,
     env: &BTreeMap<String, String>,
-    limit: Duration,
+    budget: Duration,
 ) -> Result<(), String> {
     match check {
         Check::Http {
@@ -106,12 +109,18 @@ async fn attempt(
             headers,
             body,
             expect,
-        } => http_attempt(url, method, headers, body.as_deref(), expect).await,
-        Check::Tcp { port } => TcpStream::connect(("127.0.0.1", *port))
+        } => timeout(
+            budget,
+            http_attempt(url, method, headers, body.as_deref(), expect),
+        )
+        .await
+        .unwrap_or_else(|_| Err(too_slow(budget))),
+        Check::Tcp { port } => timeout(budget, TcpStream::connect(("127.0.0.1", *port)))
             .await
+            .unwrap_or_else(|_| Err(std::io::Error::other(too_slow(budget))))
             .map(drop)
             .map_err(|error| format!("could not connect to 127.0.0.1:{port}: {error}")),
-        Check::Cmd { argv, cwd } => cmd_attempt(argv, cwd, env, limit).await,
+        Check::Cmd { argv, cwd } => cmd_attempt(argv, cwd, env, budget).await,
         Check::Log { .. } => Err("`log` checks don't make attempts".to_owned()),
     }
 }
@@ -120,49 +129,33 @@ async fn cmd_attempt(
     argv: &[String],
     cwd: &str,
     env: &BTreeMap<String, String>,
-    limit: Duration,
+    budget: Duration,
 ) -> Result<(), String> {
-    if argv.is_empty() {
-        return Err("the `cmd` check is empty".to_owned());
-    }
+    let shown = argv.first().cloned().unwrap_or_default();
     let launch = LaunchCommand {
         argv: argv.to_vec(),
         cwd: PathBuf::from(cwd),
         env: env.clone(),
     };
-    let mut child = process::command(&launch, false)
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|error| format!("could not run `{}`: {error}", argv[0]))?;
-    let pgid = child.id().map(|pid| pid as i32);
-    let guard = GroupKiller(pgid);
-    let status = match timeout(limit, child.wait()).await {
-        Ok(status) => status.map_err(|error| format!("waiting for `{}`: {error}", argv[0]))?,
+    let mut child = process::spawn(&launch, false)
+        .map_err(|error| format!("could not run `{shown}`: {error}"))?;
+    let guard = GroupKiller(child.id().map(|pid| pid as i32));
+    let waited = timeout(budget, child.wait()).await;
+    drop(guard);
+    let status = match waited {
+        Ok(status) => status.map_err(|error| format!("waiting for `{shown}`: {error}"))?,
         Err(_) => {
-            drop(guard);
             let _ = child.wait().await;
             return Err(format!(
-                "`{}` ran longer than {} and was killed",
-                argv[0],
-                humantime::format_duration(limit)
+                "`{shown}` ran longer than {} and was killed with its process group",
+                humantime::format_duration(budget)
             ));
         }
     };
-    drop(guard);
     if status.success() {
         Ok(())
     } else {
-        Err(format!("`{}` {}", argv[0], process::describe_exit(status)))
-    }
-}
-
-struct GroupKiller(Option<i32>);
-
-impl Drop for GroupKiller {
-    fn drop(&mut self) {
-        if let Some(pgid) = self.0 {
-            let _ = process::signal_group(pgid, libc::SIGKILL);
-        }
+        Err(format!("`{shown}` {}", process::describe_exit(status)))
     }
 }
 
@@ -216,7 +209,8 @@ pub(crate) fn parse_http_url(url: &str) -> Result<HttpTarget, String> {
         return Err(format!("`{url}` has no host"));
     }
     let port = match port {
-        None | Some("") => 80,
+        None => 80,
+        Some("") => return Err(format!("`{url}` has an empty port")),
         Some(text) => text
             .parse::<u16>()
             .ok()
@@ -248,7 +242,8 @@ pub(crate) fn http_request(
     if !has("connection") {
         request.push_str("Connection: close\r\n");
     }
-    if !has("content-length") && (body.is_some() || !matches!(method, "GET" | "HEAD")) {
+    let bodiless = method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD");
+    if !has("content-length") && !has("transfer-encoding") && (body.is_some() || !bodiless) {
         request.push_str(&format!("Content-Length: {}\r\n", body.map_or(0, str::len)));
     }
     request.push_str("\r\n");
@@ -260,19 +255,34 @@ pub(crate) fn http_request(
 }
 
 pub(crate) fn parse_status_line(line: &[u8]) -> Option<u16> {
-    let line = std::str::from_utf8(line).ok()?;
-    let mut parts = line.split_ascii_whitespace();
-    if !parts.next()?.starts_with("HTTP/") {
+    let rest = line.strip_prefix(b"HTTP/")?;
+    let [major, b'.', minor, b' ', a, b, c, tail @ ..] = rest else {
+        return None;
+    };
+    if !major.is_ascii_digit() || !minor.is_ascii_digit() {
         return None;
     }
-    let status = parts.next()?;
-    if status.len() != 3 {
+    if !tail.is_empty() && tail[0] != b' ' {
         return None;
     }
-    status
-        .parse()
-        .ok()
-        .filter(|status| (100..=599).contains(status))
+    let digits = [*a, *b, *c];
+    if !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let status = digits
+        .iter()
+        .fold(0u16, |status, digit| status * 10 + u16::from(digit - b'0'));
+    (100..=599).contains(&status).then_some(status)
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn is_interim(status: u16) -> bool {
+    (100..200).contains(&status) && status != 101
 }
 
 async fn http_attempt(
@@ -291,13 +301,21 @@ async fn http_attempt(
         .await
         .map_err(|error| format!("sending the request to {url}: {error}"))?;
     let mut received = Vec::new();
-    let mut buffer = [0u8; 1024];
-    let status_line = loop {
-        if let Some(end) = received.windows(2).position(|pair| pair == b"\r\n") {
-            break received[..end].to_vec();
+    let mut buffer = [0u8; 4096];
+    let status = loop {
+        if let Some(end) = find(&received, b"\r\n") {
+            let status = parse_status_line(&received[..end])
+                .ok_or_else(|| format!("{url} sent an invalid status line"))?;
+            if !is_interim(status) {
+                break status;
+            }
+            if let Some(head_end) = find(&received, b"\r\n\r\n") {
+                received.drain(..head_end + 4);
+                continue;
+            }
         }
-        if received.len() > MAX_STATUS_LINE {
-            return Err(format!("{url} sent an overlong status line"));
+        if received.len() > MAX_RESPONSE_HEAD {
+            return Err(format!("{url} sent an overlong response head"));
         }
         let read = stream
             .read(&mut buffer)
@@ -308,8 +326,16 @@ async fn http_attempt(
         }
         received.extend_from_slice(&buffer[..read]);
     };
-    let status = parse_status_line(&status_line)
-        .ok_or_else(|| format!("{url} sent an invalid status line"))?;
+    let _ = timeout(DRAIN_TIME, async {
+        let mut drained = 0;
+        while drained < MAX_DRAIN {
+            match stream.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => drained += read,
+            }
+        }
+    })
+    .await;
     if expect.accepts(status) {
         Ok(())
     } else {
@@ -344,6 +370,7 @@ mod tests {
         );
         assert!(parse_http_url("http://:80/").is_err());
         assert!(parse_http_url("http://host:0/").is_err());
+        assert!(parse_http_url("http://127.0.0.1:/").is_err());
     }
 
     #[test]
@@ -361,6 +388,13 @@ mod tests {
             get,
             "GET /graphql HTTP/1.1\r\nHost: 127.0.0.1:9\r\nConnection: close\r\n\r\n"
         );
+        let lower =
+            String::from_utf8(http_request(&target, "get", &BTreeMap::new(), None)).unwrap();
+        assert!(!lower.contains("Content-Length"));
+        let chunked = BTreeMap::from([("Transfer-Encoding".to_owned(), "chunked".to_owned())]);
+        let streamed =
+            String::from_utf8(http_request(&target, "POST", &chunked, Some("0\r\n\r\n"))).unwrap();
+        assert!(!streamed.contains("Content-Length"));
     }
 
     #[test]
@@ -369,6 +403,9 @@ mod tests {
         assert_eq!(parse_status_line(b"HTTP/1.0 200"), Some(200));
         assert_eq!(parse_status_line(b"SSH-2.0"), None);
         assert_eq!(parse_status_line(b"HTTP/1.1 2000 OK"), None);
+        assert_eq!(parse_status_line(b"HTTP/garbage 200 OK"), None);
+        assert_eq!(parse_status_line(b"HTTP/1.1 204 \xff\xfe"), Some(204));
+        assert!(is_interim(100) && is_interim(103) && !is_interim(101) && !is_interim(200));
     }
 
     #[test]

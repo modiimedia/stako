@@ -41,11 +41,20 @@ pub fn supervisor_log_path(paths: &Paths, id: &str) -> stako_state::Result<PathB
 
 pub fn log_files(paths: &Paths, id: &str, service: &str) -> stako_state::Result<Vec<PathBuf>> {
     let current = log_path(paths, id, service)?;
-    let mut files: Vec<PathBuf> = (1..)
-        .map(|n| rotated(&current, n))
-        .take_while(|path| path.exists())
-        .collect();
-    files.reverse();
+    let prefix = format!("{service}.log.");
+    let mut rotated: Vec<(u32, PathBuf)> = match fs::read_dir(logs_dir(paths, id)?) {
+        Ok(entries) => entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let number = name.to_str()?.strip_prefix(&prefix)?.parse().ok()?;
+                Some((number, entry.path()))
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    rotated.sort_by_key(|(number, _)| std::cmp::Reverse(*number));
+    let mut files: Vec<PathBuf> = rotated.into_iter().map(|(_, path)| path).collect();
     if current.exists() {
         files.push(current);
     }
@@ -110,12 +119,6 @@ impl LogFile {
             self.file.set_len(0)?;
             self.size = 0;
             return Ok(());
-        }
-        let oldest = rotated(&self.path, kept - 1);
-        match fs::remove_file(&oldest) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
         }
         for n in (1..kept - 1).rev() {
             let from = rotated(&self.path, n);

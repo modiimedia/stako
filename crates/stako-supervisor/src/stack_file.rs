@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
 use arri::{Arri, Value};
@@ -55,17 +56,26 @@ impl StackFile {
         })?;
         bytes.push(b'\n');
         let temporary = path.with_extension("json.tmp");
-        let mut file = fs::OpenOptions::new()
+        let written = fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
+            .mode(0o600)
             .open(&temporary)
-            .map_err(|error| Error::io("creating", &temporary, error))?;
-        file.write_all(&bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|error| Error::io("writing", &temporary, error))?;
-        fs::rename(&temporary, &path).map_err(|error| Error::io("renaming", &temporary, error))?;
-        Ok(path)
+            .map_err(|error| Error::io("creating", &temporary, error))
+            .and_then(|mut file| {
+                file.write_all(&bytes)
+                    .and_then(|()| file.sync_all())
+                    .map_err(|error| Error::io("writing", &temporary, error))
+            })
+            .and_then(|()| {
+                fs::rename(&temporary, &path)
+                    .map_err(|error| Error::io("renaming", &temporary, error))
+            });
+        if written.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        written.map(|()| path)
     }
 
     pub fn read(paths: &Paths, id: &str) -> Result<StackFile> {

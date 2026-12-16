@@ -34,7 +34,56 @@ services:
             .message
             .contains("restart the stack with the current stako")
     );
+    let mut rest = Vec::new();
+    std::io::Read::read_to_end(&mut stream, &mut rest).unwrap();
+    assert!(rest.is_empty(), "the connection should be closed");
     assert!(stack.client().status().is_ok());
+}
+
+#[test]
+fn bad_requests_get_bad_request_replies() {
+    let fixture = Fixture::new();
+    let mut stack = fixture.launch(
+        r#"
+version: 1
+name: proto
+services:
+  api:
+    run: [sleep, "1000"]
+"#,
+    );
+    stack.ready();
+    let socket = stack.paths.socket_path(&stack.id).unwrap();
+    let mut stream = UnixStream::connect(&socket).unwrap();
+    stream
+        .write_all(b"\xff\xfe\n{\"version\":1,\"type\":\"status\"}\n")
+        .unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let Response::Error(reply) = decode_message::<Response>(&line).unwrap() else {
+        panic!("unexpected reply {line}");
+    };
+    assert_eq!(reply.kind, ErrorKind::BadRequest);
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    assert!(matches!(
+        decode_message::<Response>(&line).unwrap(),
+        Response::Status(_)
+    ));
+
+    let mut long = UnixStream::connect(&socket).unwrap();
+    let huge = vec![b'x'; stako_supervisor::MAX_REQUEST_LINE + 10];
+    let _ = long.write_all(&huge);
+    let mut reader = BufReader::new(long);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let Response::Error(reply) = decode_message::<Response>(&line).unwrap() else {
+        panic!("unexpected reply {line}");
+    };
+    assert_eq!(reply.kind, ErrorKind::BadRequest);
+    line.clear();
+    assert_eq!(reader.read_line(&mut line).unwrap_or(0), 0);
 }
 
 #[test]

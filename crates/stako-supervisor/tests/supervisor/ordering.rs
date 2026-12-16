@@ -13,8 +13,9 @@ version: 1
 name: order
 services:
   c:
-    run: [sh, -c, "echo c >> order; exec sleep 1000"]
+    run: [sh, -c, "echo c >> order; echo c-up; exec sleep 1000"]
     after: { b: started }
+    health: { log: c-up, interval: 100ms }
   b:
     run: [sh, -c, "echo b >> order; sleep 1; echo b-up >> order; echo up; exec sleep 1000"]
     after: [a]
@@ -112,9 +113,9 @@ services:
             .clone()
     };
     assert_eq!(state("migrate").state, ServiceState::Failed);
-    assert_eq!(state("api").state, ServiceState::Blocked);
-    assert!(state("api").message.unwrap().contains("migrate"));
-    assert_eq!(state("web").state, ServiceState::Blocked);
+    let api = stack.wait_for_state("api", ServiceState::Blocked, Duration::from_secs(5));
+    assert!(api.message.unwrap().contains("migrate"));
+    stack.wait_for_state("web", ServiceState::Blocked, Duration::from_secs(5));
     assert_eq!(fixture.read("order"), "");
     assert!(stack.service_log("migrate").contains(" broken\n"));
 }
@@ -145,7 +146,7 @@ services:
     assert_eq!(db.state, ServiceState::Failed);
     assert_eq!(db.health, stako_supervisor::HealthState::Failed);
     assert_eq!(db.pid, None);
-    assert_eq!(stack.service("api").state, ServiceState::Blocked);
+    stack.wait_for_state("api", ServiceState::Blocked, Duration::from_secs(5));
     assert_eq!(fixture.read("order"), "");
 }
 

@@ -20,12 +20,9 @@ impl LeftoverCleanup {
     }
 }
 
-fn wait_until_gone(records: &[ProcessRecord], timeout: Duration) {
+fn wait_while(records: &[ProcessRecord], timeout: Duration, waiting: impl Fn(LeaderState) -> bool) {
     let deadline = Instant::now() + timeout;
-    while records
-        .iter()
-        .any(|record| record.leader_state() == LeaderState::Live)
-    {
+    while records.iter().any(|record| waiting(record.leader_state())) {
         if Instant::now() >= deadline {
             return;
         }
@@ -48,7 +45,7 @@ pub fn stop_leftover_processes(
             Err(error) => report.failed.push((record, error.to_string())),
         }
     }
-    wait_until_gone(&signalled, stop_timeout);
+    wait_while(&signalled, stop_timeout, |state| state != LeaderState::Gone);
     let mut killed = Vec::new();
     for record in signalled {
         if record.leader_state() == LeaderState::Gone {
@@ -61,7 +58,7 @@ pub fn stop_leftover_processes(
             Err(error) => report.failed.push((record, error.to_string())),
         }
     }
-    wait_until_gone(&killed, KILL_WAIT);
+    wait_while(&killed, KILL_WAIT, |state| state == LeaderState::Live);
     for record in killed {
         if record.leader_state() != LeaderState::Live {
             report.killed.push(record);

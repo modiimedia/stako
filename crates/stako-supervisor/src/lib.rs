@@ -26,9 +26,10 @@ pub use protocol::{
     Request, Response, ServiceState, ServiceStatus, StackStatus, StartupEvent, decode_message,
     encode_message,
 };
+pub use server::{MAX_REQUEST_LINE, REPLY_TIMEOUT};
 pub use stack_file::{STACK_FILE, STACK_FILE_VERSION, StackFile};
 pub use startup::{
     LOCK_FD, STARTUP_FD, StartupError, StartupReader, SupervisorProcess, spawn_supervisor,
 };
 pub use supervise::{SuperviseArgs, supervise};
-pub use supervisor::{COMMAND_STOP_GRACE, MAX_BACKOFF, MIN_BACKOFF};
+pub use supervisor::{COMMAND_STOP_GRACE, MAX_BACKOFF, MAX_LOG_LINE, MIN_BACKOFF};

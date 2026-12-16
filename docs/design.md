@@ -190,7 +190,7 @@ If `up` is interrupted, it stops whatever it has started and releases the lease 
   - Before starting any, the supervisor runs `<compose> create` once for all the stack's selected Compose services, so concurrent starts don't race to create the project's network.
   - Each service then runs attached: `<compose> up --no-deps --no-log-prefix --no-color --exit-code-from <svc> <svc>`.
   - Stopping runs `<compose> stop -t <timeout> <svc>`.
-  - Every Compose command gets the stack's resolved environment, so `${VAR:?}` in the Compose file resolves.
+  - Every Compose command gets the stack's resolved environment, so `${VAR:?}` in the Compose file resolves. `up` and `stop` for a service get that service's own resolved environment; `create` and `down`, which act on several services or the whole project, get the stack's `client_env`.
   - Removing a stack runs `<compose> -p stako-<id> down -v`, which needs no Compose file, so cleanup still works after the source directory is deleted.
 - **Order.** Services start once their `after` conditions hold, and stop in reverse order. `start` also starts anything the service waits on that isn't running; `stop` stops only the named services, so their dependents keep running.
 - **Health checks** run until they pass once, or until their timeout. There is no ongoing monitoring in v0.1. A service restarted after a crash is checked again, from the start (a `log` match resets), and shows as `starting`, with the stack `degraded`, until the check passes. The timeout runs from the first start until the service has been ready once, so a service that crashes over and over before it is ready still fails.

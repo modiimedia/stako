@@ -56,3 +56,34 @@ services:
     times.clear();
     assert!(stack.service_log("spam").contains("[stako] process "));
 }
+
+#[test]
+fn overlong_output_lines_are_split() {
+    let fixture = Fixture::new();
+    let mut stack = fixture.launch(
+        r#"
+version: 1
+name: wide
+services:
+  wide:
+    kind: task
+    run: [sh, -c, "head -c 150000 /dev/zero | tr '\\0' x; echo; echo after"]
+"#,
+    );
+    stack.ready();
+    let log = stack.service_log("wide");
+    let mut xs = 0;
+    for entry in log.lines() {
+        assert!(
+            entry.len() <= stako_supervisor::MAX_LOG_LINE + 25,
+            "{}",
+            entry.len()
+        );
+        let text = &entry[25..];
+        if !text.starts_with(stako_supervisor::SUPERVISOR_LINE_PREFIX) {
+            xs += text.bytes().filter(|byte| *byte == b'x').count();
+        }
+    }
+    assert_eq!(xs, 150000);
+    assert!(log.contains(" after\n"));
+}

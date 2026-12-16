@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use stako_manifest::{Manifest, Platform, StackFacts};
-use stako_state::{NewStack, Paths, PortPlan, PortRange, create_stack};
+use stako_state::{NewStack, Paths, PortPlan, PortRange, SupervisorLock, create_stack};
 use stako_supervisor::{
     Client, LogLimits, ServiceState, ServiceStatus, StackFile, StackStatus, StartupError,
     StartupEvent, StartupReader, SuperviseArgs, spawn_supervisor, stop_leftover_processes,
@@ -74,6 +74,12 @@ pub struct Fixture {
     pub paths: Paths,
     pub work: PathBuf,
     pub log_max_bytes: Option<u64>,
+    pub start: Option<Vec<String>>,
+}
+
+pub struct Prepared {
+    pub id: String,
+    pub lock: SupervisorLock,
 }
 
 impl Fixture {
@@ -87,6 +93,7 @@ impl Fixture {
             work,
             _dir: dir,
             log_max_bytes: None,
+            start: None,
         }
     }
 
@@ -103,6 +110,37 @@ impl Fixture {
     }
 
     pub fn launch_with(&self, yaml: &str, ports: &BTreeMap<(&str, &str), u16>) -> Stack {
+        let prepared = self.prepare(yaml, ports);
+        let process = spawn_supervisor(self.harness_command(&prepared.id), &prepared.lock).unwrap();
+        drop(prepared.lock);
+        Stack {
+            paths: self.paths.clone(),
+            id: prepared.id,
+            child: Some(process.child),
+            startup: Some(process.startup),
+            events: Vec::new(),
+        }
+    }
+
+    pub fn harness_command(&self, id: &str) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "supervisor_harness",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(HARNESS_ENV, id)
+            .env("STAKO_HOME", self.paths.root())
+            .current_dir(&self.work);
+        if let Some(bytes) = self.log_max_bytes {
+            command.env(LOG_BYTES_ENV, bytes.to_string());
+        }
+        command
+    }
+
+    pub fn prepare(&self, yaml: &str, ports: &BTreeMap<(&str, &str), u16>) -> Prepared {
         let manifest_path = self.work.join("stako.yaml");
         fs::write(&manifest_path, yaml).unwrap();
         let manifest = Manifest::load(&manifest_path).unwrap_or_else(|error| panic!("{error}"));
@@ -144,32 +182,16 @@ impl Fixture {
         let resolved = manifest
             .resolve(&facts, &selected)
             .unwrap_or_else(|error| panic!("{error}"));
-        StackFile::new(&id, &name, resolved, selected)
+        let start = self
+            .start
+            .clone()
+            .unwrap_or_else(|| selected.into_iter().collect());
+        StackFile::new(&id, &name, resolved, start)
             .write(&self.paths)
             .unwrap();
-
-        let mut command = Command::new(std::env::current_exe().unwrap());
-        command
-            .args([
-                "supervisor_harness",
-                "--exact",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(HARNESS_ENV, &id)
-            .env("STAKO_HOME", self.paths.root())
-            .current_dir(&self.work);
-        if let Some(bytes) = self.log_max_bytes {
-            command.env(LOG_BYTES_ENV, bytes.to_string());
-        }
-        let process = spawn_supervisor(command, &created.lock).unwrap();
-        drop(created.lock);
-        Stack {
-            paths: self.paths.clone(),
+        Prepared {
             id,
-            child: Some(process.child),
-            startup: Some(process.startup),
-            events: Vec::new(),
+            lock: created.lock,
         }
     }
 }
@@ -277,6 +299,58 @@ impl Drop for Stack {
     fn drop(&mut self) {
         self.kill_supervisor();
         let _ = stop_leftover_processes(&self.paths, &self.id, Duration::from_secs(1));
+        if let Ok(socket) = self.paths.socket_path(&self.id) {
+            let _ = fs::remove_file(socket);
+        }
+        let _ = fs::remove_dir(self.paths.socket_dir());
+    }
+}
+
+pub struct ReservedPort {
+    fd: std::os::fd::OwnedFd,
+    pub port: u16,
+}
+
+impl ReservedPort {
+    pub fn new() -> ReservedPort {
+        use std::os::fd::FromRawFd;
+        unsafe {
+            let raw = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+            assert!(raw >= 0);
+            let fd = std::os::fd::OwnedFd::from_raw_fd(raw);
+            let mut address: libc::sockaddr_in = std::mem::zeroed();
+            address.sin_family = libc::AF_INET as libc::sa_family_t;
+            address.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+            #[cfg(target_os = "macos")]
+            {
+                address.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+            }
+            let size = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            assert_eq!(
+                libc::bind(raw, &address as *const _ as *const libc::sockaddr, size),
+                0
+            );
+            let mut bound: libc::sockaddr_in = std::mem::zeroed();
+            let mut length = size;
+            assert_eq!(
+                libc::getsockname(
+                    raw,
+                    &mut bound as *mut _ as *mut libc::sockaddr,
+                    &mut length
+                ),
+                0
+            );
+            ReservedPort {
+                fd,
+                port: u16::from_be(bound.sin_port),
+            }
+        }
+    }
+
+    pub fn listen(self) -> TcpListener {
+        use std::os::fd::{AsRawFd, IntoRawFd};
+        assert_eq!(unsafe { libc::listen(self.fd.as_raw_fd(), 16) }, 0);
+        unsafe { std::os::fd::FromRawFd::from_raw_fd(self.fd.into_raw_fd()) }
     }
 }
 

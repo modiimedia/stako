@@ -22,6 +22,7 @@ pub fn spawn_supervisor(
     mut command: Command,
     lock: &SupervisorLock,
 ) -> io::Result<SupervisorProcess> {
+    let placeholders = occupy_inherited_fd_numbers()?;
     let (reader, writer) = io::pipe()?;
     let lock_fd = lock.as_raw_fd();
     let pipe_fd = writer.as_raw_fd();
@@ -32,7 +33,9 @@ pub fn spawn_supervisor(
     unsafe {
         command.pre_exec(move || place_inherited_fds(lock_fd, pipe_fd));
     }
-    let child = command.spawn()?;
+    let child = command.spawn();
+    drop(placeholders);
+    let child = child?;
     drop(writer);
     Ok(SupervisorProcess {
         child,
@@ -40,6 +43,24 @@ pub fn spawn_supervisor(
             reader: BufReader::new(reader),
         },
     })
+}
+
+fn occupy_inherited_fd_numbers() -> io::Result<Vec<File>> {
+    let mut held = Vec::new();
+    loop {
+        let file = File::open("/dev/null")?;
+        if file.as_raw_fd() > STARTUP_FD {
+            return Ok(held);
+        }
+        held.push(file);
+    }
+}
+
+fn set_nonblocking(fd: BorrowedFd<'_>) -> io::Result<()> {
+    let raw = fd.as_raw_fd();
+    let flags = check(unsafe { libc::fcntl(raw, libc::F_GETFL) })?;
+    check(unsafe { libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) })?;
+    Ok(())
 }
 
 fn check(result: libc::c_int) -> io::Result<libc::c_int> {
@@ -129,8 +150,11 @@ pub(crate) struct StartupWriter {
 
 impl StartupWriter {
     pub(crate) fn new(fd: Option<OwnedFd>) -> StartupWriter {
+        let file = fd.filter(|fd| {
+            set_inheritable(fd.as_fd(), false).is_ok() && set_nonblocking(fd.as_fd()).is_ok()
+        });
         StartupWriter {
-            file: fd.map(File::from),
+            file: file.map(File::from),
         }
     }
 

@@ -211,7 +211,7 @@ after:
 | Condition | Met when |
 |---|---|
 | `started` | the service's process or container has started |
-| `healthy` | its health check has passed; for a service with no `health`, the same as `started` |
+| `healthy` | its health check has passed for its current process; for a service with no `health`, the same as `started`. A service that has crashed and is waiting to restart isn't healthy until its check passes again |
 | `completed` | the task exited with status 0 (tasks only) |
 
 A list is shorthand: each service waits for `healthy`, each task for `completed`. A service can appear in the list only once.

@@ -35,7 +35,7 @@ The supervisor is a single-threaded tokio runtime. Every service has a *session*
 | `StartupReader::next_event() -> Result<Option<StartupEvent>, StartupError>` | One event; `None` when the pipe closes. |
 | `StartupReader::wait_until_ready(progress)` | Reads until `ready` (returns `Ok`), `failed` (`StartupError::Failed { service, message }`), or the pipe closing without either (`StartupError::Exited`: the supervisor died early; its reason is in `supervisor.log`). |
 
-The descriptors are placed by duplicating them to fds of 10 or more with close-on-exec first, then `dup2` onto 3 and 4, so it works whatever numbers the parent's descriptors had.
+The descriptors are placed by duplicating them to fds of 10 or more with close-on-exec first, then `dup2` onto 3 and 4, so it works whatever numbers the parent's descriptors had. Before creating the pipe and spawning, `spawn_supervisor` fills any free descriptor numbers from 0 to 4 with close-on-exec `/dev/null` descriptors, and closes them after the spawn. Without that, the pipe std uses to report a failed `exec` could get number 3 or 4 in a parent that has those closed, be overwritten by the `dup2`, and turn a failed spawn into an apparent success.
 
 ## Running a supervisor (`stako __supervise <id>`)
 
@@ -60,6 +60,8 @@ stako_supervisor::supervise(args)?;
 5. Sends `listening` on the startup pipe, then starts the `start` services and everything they wait on, sending a `service` event for each state change, and finally `ready` or `failed`, and closes the pipe.
 6. Serves the socket until it is shut down by a `shutdown` request or one of the signals.
 
+The supervisor makes its end of the startup pipe non-blocking and close-on-exec. If a write would block (the CLI stopped reading) or fails, it drops the pipe and carries on, so a stuck reader can never stall the supervisor; the CLI then sees `StartupError::Exited` and can ask the socket for status. An error from `accept` is logged and followed by a 100 ms pause, so a persistent error such as running out of descriptors doesn't spin.
+
 A failure in steps 1 to 4 is written to `supervisor.log` and sent as `failed` on the startup pipe, and `supervise` returns the error. A service failing in step 5 does not stop the supervisor: the stack stays up, degraded, so it can be inspected, and `stako <stack> down` removes it.
 
 ## The stack directory
@@ -75,13 +77,13 @@ A failure in steps 1 to 4 is written to `supervisor.log` and sent as `failed` on
 
 ### Log files
 
-Each line is `<RFC 3339 UTC timestamp with milliseconds> <text>`, for example `2026-12-16T12:00:00.123Z listening on 4000`. The timestamp is always 24 characters, so logs from several services can be merged by sorting on it. stdout and stderr are interleaved as they are read. A trailing `\r` is removed, and bytes that aren't UTF-8 are replaced with U+FFFD.
+Each line is `<RFC 3339 UTC timestamp with milliseconds> <text>`, for example `2026-12-16T12:00:00.123Z listening on 4000`. The timestamp is always 24 characters, so logs from several services can be merged by sorting on it. stdout and stderr are interleaved as they are read. A trailing `\r` is removed, and bytes that aren't UTF-8 are replaced with U+FFFD. Output lines longer than `MAX_LOG_LINE` (64 KiB) are split into lines of at most that length. A supervisor note that spans several lines is written as several timestamped lines, here and in `supervisor.log`.
 
 The supervisor writes its own lines about a service into that service's log with the prefix `[stako] ` (`SUPERVISOR_LINE_PREFIX`): `started process <pid>: <argv>`, `health check passed`, `health check failed: <reason>`, `process <pid> exited with status <n>`, `… restarting in 2s`, `stopping with SIGTERM`, `still running after 10s; sending SIGKILL`, and `not started: <reason>` for blocked services. `up` printing the last 30 lines of a failed service's log therefore shows why it failed.
 
-Rotation happens before a line is written that would take the current file past `LogLimits::max_bytes` (default `DEFAULT_LOG_MAX_BYTES`, 10 MiB): `.1` becomes `.2` (the old `.2` is deleted), the current file becomes `.1`, and a new current file is started. `LogLimits::files` (default `DEFAULT_LOG_FILES`, 3) counts the current file, so at most 30 MiB per service is kept. A single line longer than the limit is still written whole.
+Rotation happens before a line is written that would take the current file past `LogLimits::max_bytes` (default `DEFAULT_LOG_MAX_BYTES`, 10 MiB): `.1` becomes `.2` (replacing the old `.2`), the current file becomes `.1`, and a new current file is started. `LogLimits::files` (default `DEFAULT_LOG_FILES`, 3) counts the current file, so at most 30 MiB per service is kept. A single line longer than the limit is still written whole.
 
-For `stako logs --tail N`, W5 reads the files from disk: `log_files(paths, id, service)` returns the existing files oldest first (`.2`, `.1`, current). `log_path`, `logs_dir` and `supervisor_log_path` give the individual paths. The files are written only by the supervisor, with `O_APPEND`, so they can be read at any time, including after a crash.
+For `stako logs --tail N`, W5 reads the files from disk: `log_files(paths, id, service)` lists the logs directory and returns every `<service>.log.<n>` and the current file, oldest first (`.2`, `.1`, current), so a gap in the numbers doesn't hide older files. `log_path`, `logs_dir` and `supervisor_log_path` give the individual paths. The files are written only by the supervisor, with `O_APPEND`, so they can be read at any time, including after a crash.
 
 ## Socket protocol
 
@@ -104,7 +106,7 @@ Requests (`Request`):
 | `follow_logs` | `services` (empty for all) | `following`, then a `log` for every new line, until the client disconnects or the supervisor shuts down |
 | `shutdown` | — | `done` once every service has stopped; the supervisor then exits |
 
-A connection can carry any number of requests, one at a time. Replies (`Response`):
+A connection can carry any number of requests, one at a time. A request line may be at most `MAX_REQUEST_LINE` (64 KiB): a longer one gets `bad_request` and the connection is closed. A line that isn't UTF-8 gets `bad_request` and the connection stays open. Each reply must be written within `REPLY_TIMEOUT` (5 s), or the connection is dropped, so a client that stops reading can't hold a request open. `start`, `stop` and `restart` sent while the supervisor is shutting down get `shutting_down`. Replies (`Response`):
 
 | `type` | Fields |
 |---|---|
@@ -152,25 +154,31 @@ Startup events (`StartupEvent`), on the pipe only: `listening { pid }`, `service
 
 ## Behaviour
 
-**Order.** A session first waits until every `after` condition holds: `started` once the dependency's process was spawned, `healthy` once it was ready (its check passed, or it has none), `completed` once a task exited 0. If a dependency's session ends without meeting the condition (failed, blocked, exited, stopped), the service becomes `blocked` and never starts. Unrelated services keep starting.
+**Readiness.** A service is *ready* while its current process runs and its health check has passed in this run (or it has no check). It stops being ready the moment that process exits, while it waits out a backoff, and while a restarted process's check hasn't passed again. The supervisor also remembers whether it has *ever* been ready since it was last started; that decides `exited` versus `failed`, the health deadline, and whether a `starting` service makes the stack `degraded`. Both are cleared when the service is stopped.
 
-**`start`** starts the named services, plus every dependency that isn't running (a completed task counts as running for its dependents, and is only run again if named). A service already running is left alone. The reply comes once all of them are ready, or with the first failure (a `failed` service is reported before one `blocked` by it).
+**Order.** A session first waits until every `after` condition holds: `started` while the dependency has a running process, `healthy` while it is ready, `completed` once a task exited 0. A dependency that is restarting is waited for, not treated as ready. If a dependency's session ends without meeting the condition (failed, blocked, exited, stopped), the service becomes `blocked` and never starts. Unrelated services keep starting.
+
+**Concurrent requests.** Every lifecycle change of a service (claiming it for a start, stopping it) holds that service's lock, so changes to one service happen one at a time. A `stop` signals the service's session and waits until the session has ended and its process group is gone before it marks the service `stopped`; a second `stop`, or a `shutdown` that arrives during a `stop`, waits for the same thing. A `restart` is a `stop` followed by a `start`, so it never starts a second process while the first is still stopping. Each check of the stop signal comes before the step it guards: before a service is reported ready, before a backoff, and before a spawn; the session's selects are `biased` towards the stop signal.
+
+**`start`** starts the named services, plus every dependency that isn't running (a completed task counts as running for its dependents, and is only run again if named). A service already running is left alone. The reply comes once all of them are ready, or with the first failure (a `failed` service is reported before one `blocked` by it), or with `shutting_down` if a shutdown starts meanwhile.
 
 **`stop`** stops only the named services, dependents first among them; services outside the set that depend on them keep running. **Shutdown** stops every service the same way: a service is stopped only once everything that waits on it has stopped, and services with no order between them stop at the same time.
 
 **Stopping a process** asks the driver for a `StopAction`. For `Signal(sig)` the signal goes to the process group, and after `stop.timeout` the group gets `SIGKILL`. For `Command(cmd)` the command is run, and the group gets `SIGKILL` after `stop.timeout + COMMAND_STOP_GRACE` (5 s), giving a command such as `compose stop -t <timeout>` time to finish. Either way the group gets `SIGKILL` once the leader has exited, so nothing in it outlives the service.
 
-**Processes.** Every process runs in its own process group (`process_group(0)`), with stdin on `/dev/null`, stdout and stderr piped to the log, the supervisor's environment plus the driver's `env` (the service's resolved environment), and `supervisor.lock` closed. As soon as it is spawned its `ProcessRecord::capture(service, pid, pid)` is added to `processes.json`. When the leader exits, the rest of its group gets `SIGKILL` and the record is removed. (The group id can't be reused while any member is alive; between the leader being reaped and that `killpg` there is a window of microseconds in which the id could only be reused if every pid on the system were cycled through.)
+**Environment.** A service's process, its health check `cmd`, its stop command and a driver's `prepare` commands inherit the supervisor's own environment, which is the environment of whoever ran `stako up`, with the command's `env` added on top (a variable in both takes the value from `env`). This is intended: tools found through `PATH`, `HOME`, proxy and locale settings and the like work the same as in the user's shell. A stack started from a different shell can therefore see different values for variables the manifest doesn't set; anything a service depends on should be in the manifest's `env`.
+
+**Processes.** Every process runs in its own process group (`process_group(0)`), with stdin on `/dev/null`, stdout and stderr piped to the log, the environment above, and `supervisor.lock` closed. As soon as it is spawned its `ProcessRecord::capture(service, pid, pid)` is added to `processes.json`. When the leader exits on its own, the rest of its group gets `SIGKILL` and the record is removed. (After a stop, the group was already killed while the leader was known to be unreaped, so no signal is sent to a group id that may have been reused.) (The group id can't be reused while any member is alive; between the leader being reaped and that `killpg` there is a window of microseconds in which the id could only be reused if every pid on the system were cycled through.)
 
 **Health checks** run once per run of the process, until they pass:
 
 - each `http`, `tcp` and `cmd` attempt is limited to `attempt_limit(interval)` = max(interval, `MIN_ATTEMPT_LIMIT` = 5 s), and is also cut off at the check's deadline; attempts start `interval` apart and never overlap;
-- `http` is a minimal HTTP/1.1 client over a plain TCP connection: it sends the method, the headers, `Host` and `Connection: close` unless given, `Content-Length` when there is a body (or the method isn't `GET`/`HEAD`) and the body, then reads only the status line. Redirects are never followed; `Expect::accepts` decides. `https://` URLs fail with a message suggesting `tcp` or `cmd`;
+- `http` is a minimal HTTP/1.1 client over a plain TCP connection: it sends the method, the headers, `Host` and `Connection: close` unless given, `Content-Length` when there is a body or the method isn't `GET` or `HEAD` (compared without case, and never alongside a `Transfer-Encoding` header), and the body. It reads the response head (at most 64 KiB), skipping `1xx` responses other than `101`, takes the status from the status line, then reads and discards up to 64 KiB of the body for up to a second so the server doesn't see a reset. Redirects are never followed; `Expect::accepts` decides. `https://` URLs fail with a message suggesting `tcp` or `cmd`;
 - `tcp` connects to `127.0.0.1:<port>`;
 - `cmd` runs in its own process group with the service's environment; one that runs over its limit is killed with its whole group;
 - `log` matches each output line of the current run against the regular expression. A new run has a new matcher, so a match from before a restart doesn't count.
 
-The deadline is `timeout` from when the session started, across crash restarts, until the service has been ready once; a service that crash-loops before it is ready therefore fails after `timeout`. After it has been ready, each new run gets its own `timeout`. A check that times out marks the service `failed`, and its process is stopped.
+The deadline is `timeout` from when the session started, across crash restarts, until the service has been ready once; a service that crash-loops before it is ready therefore fails after `timeout`. The backoff before a restart is cut short by that deadline: once it passes, the service fails with *"the health check did not pass within …: the process …"* instead of being spawned again. After it has been ready, each new run gets its own `timeout`. A check that times out marks the service `failed`, and its process is stopped.
 
 **Restarts.** When a process exits, its `restart` policy decides: `always` restarts it (except a task that succeeded), `on-failure` restarts it unless it exited 0, `never` doesn't. The delay starts at `MIN_BACKOFF` (1 s) and doubles up to `MAX_BACKOFF` (30 s); it goes back to 1 s after a run that lasted at least 30 s. Restarts reuse the resolved command, never rebuild, and count in `restarts`. A `restart` request starts a new session, which resets the count.
 
@@ -190,7 +198,7 @@ pub enum StopAction { Signal(Signal), Command(LaunchCommand) }
 
 A driver only describes commands; the core runs them. It spawns the `launch` command as the service's process, with everything above (groups, records, logs, health, restarts) applied the same way to every driver.
 
-- `prepare` is called once per start operation (the initial start, and each `start` or `restart` request) with every service of that driver about to start, before any of them is launched. Its commands run one after another to completion, with output in `supervisor.log`; a non-zero exit fails those services with the command's last stderr lines. It must be safe to call again.
+- `prepare` is called once per start operation (the initial start, and each `start` or `restart` request) with every service of that driver about to start, before any of them is launched. Start operations run their `prepare` one at a time. Its commands run one after another to completion, each in its own process group, with output in `supervisor.log`; a non-zero exit fails that driver's services with the command's last stderr lines, and other drivers' services carry on. A `stop` of a service waiting for its `prepare` stops it at once. On shutdown a running `prepare` command is killed with its whole group, and its services end as `stopped`, not `failed`. It must be safe to call again.
 - `launch` returns the long-running command. Its stdout and stderr become the service's log, its exit is the service's exit.
 - `stop` says how to stop it (see Behaviour).
 - `name` is what `status` reports as `driver`.
@@ -269,7 +277,7 @@ fn start(paths: &Paths, created: stako_state::CreatedStack, stack: stako_manifes
 
 ## Tests
 
-`tests/supervisor/` runs the supervisor as a real separate process. The test binary is its own harness: `supervisor_harness` is a test that does nothing unless `STAKO_TEST_SUPERVISE=<id>` is set, in which case it calls `SuperviseArgs::from_inherited_fds` and `supervise` and exits. `support::Fixture::launch` writes a manifest to a temporary directory, resolves it, creates the stack under a temporary `STAKO_HOME`, and starts the test binary through `spawn_supervisor` with `supervisor_harness --exact`. `STAKO_TEST_LOG_MAX_BYTES` sets the rotation size. Dropping a `Stack` kills its supervisor and runs `stop_leftover_processes`, so no test leaves processes behind.
+`tests/supervisor/` runs the supervisor as a real separate process. The test binary is its own harness: `supervisor_harness` is a test that does nothing unless `STAKO_TEST_SUPERVISE=<id>` is set, in which case it calls `SuperviseArgs::from_inherited_fds` and `supervise` and exits. `support::Fixture::launch` writes a manifest to a temporary directory, resolves it, creates the stack under a temporary `STAKO_HOME`, and starts the test binary through `spawn_supervisor` with `supervisor_harness --exact`. `STAKO_TEST_LOG_MAX_BYTES` sets the rotation size. Dropping a `Stack` kills its supervisor and runs `stop_leftover_processes`, so no test leaves processes behind. It also removes the stack's socket. `closed_fds_harness` is a second harness: with `STAKO_TEST_CLOSED_FDS` set, it closes descriptors 0 to 4 and checks that `spawn_supervisor` still reports a failed `exec` and still starts a working supervisor. `concurrency.rs` covers overlapping `stop`, `restart` and `shutdown` requests and readiness during a dependency's restart. Tests wait by polling (`eventually`, `wait_for_state`), never by fixed sleeps alone, and `ReservedPort` holds a bound but not yet listening socket so no other process can take a port a test is about to use.
 
 ## Layout
 
