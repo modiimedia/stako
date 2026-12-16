@@ -1,0 +1,121 @@
+# stako 🥞
+
+**Run many isolated copies of a dev stack on one machine, without port or data conflicts.**
+
+> **Status: design stage.** Nothing here is usable yet. This README describes what stako is meant to become.
+
+*Stako* is Esperanto for "stack".
+
+## Why
+
+Most local dev setups assume one stack per machine: one Postgres on 5432, one API on 4000, one supervisor, one set of container names. That breaks as soon as several things want a stack at once: a few coding agents working in parallel, an agent reviewing a PR while you run benchmarks, or parallel end-to-end test shards.
+
+When two stacks share a machine, they collide in more places than ports:
+
+- **Data.** Background workers in one stack act on rows another stack's tests created.
+- **Control plane.** A second `up` silently attaches to the first stack's supervisor and runs the wrong code.
+- **Names and paths.** Fixed container names, log files and job directories get overwritten.
+- **Binaries.** A rebuild for one stack swaps the binary under another.
+
+stako gives every stack its own identity, and derives everything the stack uses from it: ports, container project names, data volumes, sockets, paths and the processes it runs.
+
+## Ideas
+
+- **One manifest.** Every service, its ports, health check, dependencies and URLs are declared once in `stako.yaml`. Nothing else hard-codes a local port.
+- **Allocated, not hashed.** Each stack leases a block of ports from a machine-wide registry, so stacks never collide. Your default stack can still claim each service's usual ports.
+- **Everything reads from env.** Services, Compose files and tests get their addresses from environment variables that stako sets per stack.
+- **stako runs the stack.** Each stack has its own supervisor for host processes and containers, with dependency ordering and health checks.
+- **Native host processes.** Build with your usual tools and run the binary. No images or cluster needed, the same on macOS and Linux.
+- **Stacks have owners.** Every stack records who started it and why, so agents can find their own stacks and leave others alone.
+
+## A taste
+
+```yaml
+# stako.yaml
+name: shopfront
+
+compose:
+  file: docker-compose.yml
+
+services:
+  postgres:
+    compose: postgres
+    port: 5432
+    health: { cmd: "pg_isready -h 127.0.0.1 -p {self.port} -U postgres" }
+
+  migrate:
+    kind: task
+    run: sqlx migrate run
+    after: { postgres: healthy }
+
+  api:
+    build: cargo build -p api
+    artifact: target/debug/api
+    run: "{self.artifact}"
+    port: 4000
+    url: "http://127.0.0.1:{self.port}"
+    after: { migrate: completed }
+    health: { http: /healthz }
+
+env:
+  DATABASE_URL: "postgres://postgres:dev@127.0.0.1:{postgres.port}/shop"
+  API_URL: "{api.url}"
+
+profiles:
+  test: [postgres, migrate]
+```
+
+The Compose file reads its ports from stako:
+
+```yaml
+services:
+  postgres:
+    image: postgres:16
+    ports: ["127.0.0.1:${STAKO_POSTGRES_PORT:?run via stako}:5432"]
+```
+
+Then:
+
+```bash
+# start a stack, tagged with why it exists
+stako up --name fix-checkout --purpose "Fix checkout rounding" --label ticket=SHOP-412
+
+# run any local command against a specific stack
+stako fix-checkout exec -- cargo test -p api
+stako fix-checkout exec -- cargo bench
+
+# manage services within a stack
+stako fix-checkout restart api
+stako fix-checkout logs api --since 5m
+
+# start a fresh stack, run a command, tear it down, even on failure
+stako run --rm --profile test -- cargo test -p worker
+
+# see every stack on the machine, and who owns it
+stako ls
+stako ls --mine
+```
+
+```
+NAME           OWNER              STATE      AGE   MEM    PURPOSE
+fix-checkout   agent:sess-a1b2    healthy    14m   1.1G   Fix checkout rounding
+run-x8p2       agent:sess-c3d4    running    40s   0.9G   e2e shard 3
+shopfront      alice              healthy    2m    1.0G   —
+```
+
+## Non-goals
+
+- **Not an orchestrator.** stako runs stacks on one machine. It doesn't schedule across machines or replace Kubernetes in production.
+- **No opinions about where stacks come from.** Worktrees, separate clones or test runners are all the same to stako.
+- **No build cache isolation.** Builds are yours to run and share; stako only pins what a stack runs.
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this project by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
