@@ -1,0 +1,63 @@
+version: 1
+name: shopfront
+
+compose:
+  file: docker-compose.yml
+  command: docker compose
+
+env:
+  POSTGRES_PORT: "{postgres.port}"
+  REDIS_PORT: "{redis.port}"
+  DATABASE_URL: "postgres://postgres:dev@127.0.0.1:{postgres.port}/shop"
+  REDIS_URL: "redis://127.0.0.1:{redis.port}"
+  API_URL: "{api.url}"
+  WEB_URL: "{web.url}"
+
+services:
+  postgres:
+    compose: postgres
+    port: 5432
+    health:
+      cmd: pg_isready -h 127.0.0.1 -p {self.port} -U postgres
+      interval: 1s
+      timeout: 30s
+
+  redis:
+    compose: redis
+    port: 6379
+    health: { tcp: "{self.port}" }
+
+  migrate:
+    kind: task
+    run: sqlx migrate run
+    after: [postgres]
+
+  api:
+    build: cargo build -p api
+    artifact: target/debug/api
+    run: "{self.artifact}"
+    port: 4000
+    url: "http://127.0.0.1:{self.port}"
+    env:
+      PORT: "{self.port}"
+    after: [migrate, redis]
+    health:
+      http: /healthz
+      interval: 500ms
+
+  worker:
+    build: cargo build -p worker
+    artifact: target/debug/worker
+    run: "{self.artifact}"
+    after: [migrate, redis]
+    health: { log: "worker ready" }
+
+  web:
+    run: npm --prefix web run dev -- --port {self.port} --strictPort
+    port: 5173
+    url: "http://127.0.0.1:{self.port}"
+    after: [api]
+    health: { http: / }
+
+profiles:
+  test: [postgres, redis, migrate]

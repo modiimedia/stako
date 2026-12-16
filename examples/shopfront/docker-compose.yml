@@ -1,0 +1,15 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_PASSWORD: dev
+      POSTGRES_DB: shop
+    ports: ["127.0.0.1:${POSTGRES_PORT:?run via stako}:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+
+  redis:
+    image: redis:7
+    ports: ["127.0.0.1:${REDIS_PORT:?run via stako}:6379"]
+
+volumes:
+  pgdata: {}

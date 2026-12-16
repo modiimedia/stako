@@ -32,6 +32,7 @@ stako gives every stack its own identity, and derives everything the stack uses 
 
 ```yaml
 # stako.yaml
+version: 1
 name: shopfront
 
 compose:
@@ -58,6 +59,7 @@ services:
     health: { http: /healthz }
 
 env:
+  POSTGRES_PORT: "{postgres.port}"
   DATABASE_URL: "postgres://postgres:dev@127.0.0.1:{postgres.port}/shop"
   API_URL: "{api.url}"
 
@@ -65,13 +67,13 @@ profiles:
   test: [postgres, migrate]
 ```
 
-The Compose file reads its ports from stako:
+The Compose file reads its ports from the environment stako sets:
 
 ```yaml
 services:
   postgres:
     image: postgres:16
-    ports: ["127.0.0.1:${STAKO_POSTGRES_PORT:?run via stako}:5432"]
+    ports: ["127.0.0.1:${POSTGRES_PORT:?run via stako}:5432"]
 ```
 
 Then:
@@ -85,7 +87,8 @@ stako fix-checkout exec -- cargo test -p api
 stako fix-checkout exec -- cargo bench
 
 # manage services within a stack
-stako fix-checkout restart api
+stako fix-checkout restart api                # rebuilds first, then restarts
+stako fix-checkout restart api --no-rebuild   # same binary, fresh process
 stako fix-checkout logs api --since 5m
 
 # start a fresh stack, run a command, tear it down, even on failure
@@ -121,6 +124,11 @@ The two layers work together: a VM keeps one agent's work apart from everyone el
 stako base    exec -- cargo bench -p api
 stako feature exec -- cargo bench -p api
 ```
+
+## Docs
+
+- [The manifest (`stako.yaml`)](docs/manifest.md), draft schema
+- [Example: shopfront](examples/shopfront/)
 
 ## Non-goals
 
