@@ -281,7 +281,7 @@ A `cmd` health check can run tools inside the container:
 postgres:
   compose: postgres
   port: 5432
-  health: { cmd: docker compose exec -T postgres pg_isready -U postgres }
+  health: { cmd: docker compose exec -T postgres pg_isready -h 127.0.0.1 -U postgres }
 ```
 
 That works because `COMPOSE_PROJECT_NAME` and `COMPOSE_FILE` are in the check's environment, and it needs nothing installed on the host.

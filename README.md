@@ -42,7 +42,7 @@ services:
   postgres:
     compose: postgres
     port: 5432
-    health: { cmd: docker compose exec -T postgres pg_isready -U postgres }
+    health: { cmd: docker compose exec -T postgres pg_isready -h 127.0.0.1 -U postgres }
 
   migrate:
     kind: task
