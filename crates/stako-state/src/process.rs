@@ -250,23 +250,28 @@ mod tests {
     use std::process::{Child, Command};
     use std::time::{Duration, Instant};
 
-    struct KillOnDrop(Child);
+    struct KillOnDrop {
+        child: Child,
+        _spawning: std::sync::RwLockReadGuard<'static, ()>,
+    }
 
     impl Drop for KillOnDrop {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
     }
 
     fn sleeper() -> KillOnDrop {
-        KillOnDrop(
-            Command::new("sleep")
+        let spawning = crate::test_support::spawning_children();
+        KillOnDrop {
+            child: Command::new("sleep")
                 .arg("30")
                 .process_group(0)
                 .spawn()
                 .unwrap(),
-        )
+            _spawning: spawning,
+        }
     }
 
     #[test]
@@ -312,7 +317,7 @@ mod tests {
     #[test]
     fn mismatched_records_are_never_signalled() {
         let mut child = sleeper();
-        let pid = child.0.id() as i32;
+        let pid = child.child.id() as i32;
         let record = ProcessRecord::capture("sleeper", pid, pid).unwrap();
         assert!(record.is_same_live_process());
 
@@ -337,12 +342,12 @@ mod tests {
         assert!(!wrong_group.is_same_live_process());
         assert_eq!(wrong_group.signal_group(0).unwrap(), SignalOutcome::Stale);
 
-        assert!(child.0.try_wait().unwrap().is_none());
+        assert!(child.child.try_wait().unwrap().is_none());
         assert_eq!(
             record.signal_group(libc::SIGKILL).unwrap(),
             SignalOutcome::Sent
         );
-        child.0.wait().unwrap();
+        child.child.wait().unwrap();
         assert!(!record.is_same_live_process());
         assert_eq!(
             record.signal_group(libc::SIGKILL).unwrap(),
@@ -353,7 +358,7 @@ mod tests {
     #[test]
     fn zombie_leader_is_not_live_but_its_group_is_still_signalled() {
         let mut child = sleeper();
-        let pid = child.0.id() as i32;
+        let pid = child.child.id() as i32;
         let record = ProcessRecord::capture("sleeper", pid, pid).unwrap();
         unsafe { libc::kill(pid, libc::SIGKILL) };
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -366,7 +371,7 @@ mod tests {
             assert!(!record.is_same_live_process());
             assert_eq!(record.signal_group(0).unwrap(), SignalOutcome::Sent);
         }
-        child.0.wait().unwrap();
+        child.child.wait().unwrap();
         assert_eq!(record.leader_state(), LeaderState::Gone);
     }
 

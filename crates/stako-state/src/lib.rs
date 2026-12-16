@@ -10,6 +10,8 @@ mod probe;
 mod process;
 mod registry;
 mod stack;
+#[cfg(test)]
+mod test_support;
 mod versioned;
 
 pub use activity::{last_activity, record_activity, record_activity_at};

@@ -1138,6 +1138,17 @@ dependencies = [
 [[package]]
 name = "stako-supervisor"
 version = "0.0.0"
+dependencies = [
+ "arri",
+ "humantime",
+ "libc",
+ "regex",
+ "stako-manifest",
+ "stako-state",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
 
 [[package]]
 name = "stringprep"

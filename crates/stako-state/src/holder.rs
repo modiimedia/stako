@@ -177,6 +177,7 @@ mod tests {
 
     #[test]
     fn names_the_holder_of_a_listening_port() {
+        let _spawning = crate::test_support::spawning_children();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let holder = find_port_holder(port);

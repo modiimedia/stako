@@ -85,7 +85,7 @@ There is one binary, `stako`. It acts as the CLI, and as a stack's supervisor wh
 |---|---|
 | State root | `$STAKO_HOME`, default `~/.local/state/stako` on both platforms |
 | Registry | `<root>/registry.json`, plus `<root>/registry.lock`, which is never replaced |
-| Stack directory | `<root>/stacks/<id>/`: manifest snapshot, resolved env, logs, pinned artifacts, `supervisor.lock`, `processes.json`, `last_activity` |
+| Stack directory | `<root>/stacks/<id>/`: manifest snapshot, the resolved stack (`resolved.json`), logs, `supervisor.log`, pinned artifacts, `supervisor.lock`, `processes.json`, `last_activity` |
 | Machine config | `~/.config/stako/config.toml`, optional. See [Machine config](#machine-config). |
 | Supervisor sockets | `$XDG_RUNTIME_DIR/stako/` on Linux, falling back to `/tmp/stako-<uid>/`; `/tmp/stako-<uid>/` on macOS. If `$STAKO_HOME` is set, the directory name gets a short hash of it (`stako-<hash>`, `stako-<uid>-<hash>`), so isolated test setups don't share sockets. Each stack's socket is `<id>.sock`. |
 
@@ -173,12 +173,12 @@ Changing the pool only affects stacks started afterwards.
 2. Run each distinct `build` command once, in the source directory. If one fails, stop: nothing has been leased yet.
 3. Holding `registry.lock`: lease ports, create the stack's directory and take its `supervisor.lock`, then write its entry. If anything fails, the directory is removed, so the registry never lists a stack that has no directory.
 4. Copy each `artifact` into the stack directory.
-5. Snapshot the manifest and write the resolved environment.
-6. Start the supervisor detached, in its own session, with stdin, stdout and stderr on `/dev/null` and its own diagnostics in `<stack dir>/supervisor.log`. It inherits the `supervisor.lock` and a startup pipe. It reports on the pipe once its socket is listening, or writes the reason and exits if it can't start.
-7. The supervisor starts services in dependency order. `up` reports progress on stderr until every started service is ready.
+5. Snapshot the manifest and write the resolved stack to `resolved.json`: every service's resolved command, environment, health check and ports, and which services to start.
+6. Start the supervisor detached, in its own session, with stdin, stdout and stderr on `/dev/null` and its own diagnostics in `<stack dir>/supervisor.log`. It inherits the `supervisor.lock` as fd 3 and a startup pipe as fd 4. It reports on the pipe once its socket is listening, or writes the reason and exits if it can't start.
+7. The supervisor starts services in dependency order, reporting each service's state changes on the startup pipe, then `ready` or `failed`. `up` prints that progress on stderr until every started service is ready.
 8. Print the result: the stack's name and how to use it, or with `--json`, an object with `name`, `id`, `owner`, `ports`, `env` and the services' states on stdout.
 
-If a service fails to start, `up` prints the last 30 lines of its log, leaves the stack in place so it can be inspected, and exits non-zero. `stako <stack> down` removes it.
+If a service fails to start, `up` prints the last 30 lines of its log, leaves the stack in place so it can be inspected, and exits non-zero. The supervisor keeps running, with the stack `degraded`, and services that don't wait on the failed one keep starting. `stako <stack> down` removes it.
 
 If `up` is interrupted, it stops whatever it has started and releases the lease before exiting.
 
@@ -190,15 +190,16 @@ If `up` is interrupted, it stops whatever it has started and releases the lease 
   - Before starting any, the supervisor runs `<compose> create` once for all the stack's selected Compose services, so concurrent starts don't race to create the project's network.
   - Each service then runs attached: `<compose> up --no-deps --no-log-prefix --no-color --exit-code-from <svc> <svc>`.
   - Stopping runs `<compose> stop -t <timeout> <svc>`.
-  - Every Compose command gets the stack's resolved environment, so `${VAR:?}` in the Compose file resolves.
+  - Every Compose command gets the stack's resolved environment, so `${VAR:?}` in the Compose file resolves. `up` and `stop` for a service get that service's own resolved environment; `create` and `down`, which act on several services or the whole project, get the stack's `client_env`.
   - Removing a stack runs `<compose> -p stako-<id> down -v`, which needs no Compose file, so cleanup still works after the source directory is deleted.
-- **Order.** Services start once their `after` conditions hold, and stop in reverse order.
-- **Health checks** run until they pass once, or until their timeout. There is no ongoing monitoring in v0.1.
+- **Order.** Services start once their `after` conditions hold, and stop in reverse order. `start` also starts anything the service waits on that isn't running; `stop` stops only the named services, so their dependents keep running.
+- **Health checks** run until they pass once, or until their timeout. There is no ongoing monitoring in v0.1. A service restarted after a crash is checked again, from the start (a `log` match resets), and shows as `starting`, with the stack `degraded`, until the check passes. The timeout runs from the first start until the service has been ready once, so a service that crashes over and over before it is ready still fails.
 - **Failure.** If a task exits non-zero, a health check times out, or a service with `restart: never` exits before it's ready, nothing that waits on it starts, and `up` fails straight away.
-- **Restarts.** A service that exits is restarted according to its `restart` policy, with backoff from 1 to 30 seconds. Automatic restarts never rebuild.
-- **Logs.** Each service's stdout and stderr go to its own file, each line prefixed with an RFC 3339 UTC timestamp, rotated at 10 MB with three files kept. The CLI reads them directly from disk, so they're readable even after the supervisor crashes.
-- **API.** Newline-delimited JSON over the stack's Unix socket. Every message carries a protocol version. Requests: `status`, `start`, `stop`, `restart`, `follow_logs`, `shutdown`. If versions don't match, the CLI tells the user to restart the stack with the current stako.
-- **If the supervisor dies,** its services may keep running. `down` and `prune` on a crashed stack signal the recorded process groups (after the checks above) and run `<compose> -p stako-<id> down -v`.
+- **Restarts.** A service that exits is restarted according to its `restart` policy, with backoff from 1 to 30 seconds, doubling each time and starting over at 1 second after a run of at least 30 seconds. A task that exits 0 is never restarted, even with `restart: always`. Automatic restarts never rebuild.
+- **Logs.** Each service's stdout and stderr go to its own file, `logs/<service>.log`, each line prefixed with an RFC 3339 UTC timestamp with milliseconds, rotated at 10 MiB with three files kept (`<service>.log`, `.1`, `.2`). The supervisor adds its own lines about the service (started, exited, restarting, stopping) with a `[stako] ` prefix. The CLI reads them directly from disk, so they're readable even after the supervisor crashes.
+- **API.** Newline-delimited JSON over the stack's Unix socket. Every message carries a protocol version. Requests: `status`, `start`, `stop`, `restart`, `follow_logs`, `shutdown`. If versions don't match, the CLI tells the user to restart the stack with the current stako. The messages are listed in [stako-supervisor internals](internals/stako-supervisor.md).
+- **Stopping** the stack on `shutdown`, `SIGTERM`, `SIGINT` or `SIGHUP` stops every service in reverse dependency order, each with its stop signal and then `SIGKILL` after its timeout, then removes the socket and exits.
+- **If the supervisor dies,** its services may keep running. `down` and `prune` on a crashed stack send `SIGTERM` to the recorded process groups (after the checks above), then `SIGKILL` to any still running after the stop timeout, and run `<compose> -p stako-<id> down -v`.
 
 ### Commands against a stack
 
@@ -399,6 +400,10 @@ Candidates, ordered by how much they'll matter once v0.1 is in use. We'll reorde
 | 2026-12-16 | `registry.json` and `processes.json` carry a format `version` | A newer stako may change them; an older one should refuse rather than misread. (W2) |
 | 2026-12-16 | A stack's directory and `supervisor.lock` are created before its registry entry is written | The registry then never lists a stack with no directory; a crash in between leaves only an unlisted directory. (W2 review) |
 | 2026-12-16 | Process records on macOS use `kern.bootsessionuuid` as the boot ID | `kern.boottime` shifts when the clock is adjusted, which would make cleanup skip live processes. (W2 review) |
+| 2026-12-16 | The supervisor reads its stack from `resolved.json`, written by `up`, and gets `supervisor.lock` and the startup pipe as fds 3 and 4 | The resolved stack is too big for arguments, and fixed descriptor numbers need no extra arguments or environment variables that services would inherit. (W3) |
+| 2026-12-16 | Health checks run again after a crash restart, and the stack shows `degraded` until they pass | A restarted process isn't ready just because the previous one was; the manifest already said a `log` match resets on restart. (W3) |
+| 2026-12-16 | A failed service doesn't stop the supervisor or unrelated services | `up` fails straight away and the stack stays for inspection, as the lifecycle says; stopping more would hide what happened. (W3) |
+| 2026-12-16 | Drivers describe commands (`prepare`, `launch`, `stop`) and the supervisor core runs them | Compose services run attached, so they need the same process groups, records, logs, health checks and restarts as run services; only their commands differ. (W3) |
 
 ## Status
 
