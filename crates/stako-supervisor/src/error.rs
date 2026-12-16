@@ -27,6 +27,8 @@ pub enum Error {
     UnsupportedStackFile { path: PathBuf, version: u64 },
     #[error("the stack file starts {service:?}, which the stack does not define")]
     UnknownStartService { service: String },
+    #[error("removing the Compose project `{project}` failed: {message}")]
+    Compose { project: String, message: String },
 }
 
 impl Error {

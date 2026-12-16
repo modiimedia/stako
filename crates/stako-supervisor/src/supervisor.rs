@@ -28,6 +28,13 @@ use crate::stack_file::StackFile;
 pub const MIN_BACKOFF: Duration = Duration::from_secs(1);
 pub const MAX_BACKOFF: Duration = Duration::from_secs(30);
 pub const COMMAND_STOP_GRACE: Duration = Duration::from_secs(5);
+pub const STOP_COMMAND_DRAIN: Duration = Duration::from_secs(2);
+
+enum StopRace {
+    Exited,
+    Finished(Option<std::process::Output>),
+    TimedOut,
+}
 pub const MAX_LOG_LINE: usize = 64 * 1024;
 const READER_DRAIN: Duration = Duration::from_secs(2);
 const FOLLOW_BUFFER: usize = 4096;
@@ -111,6 +118,7 @@ pub(crate) struct Shared {
     shutdown_done: watch::Sender<bool>,
     prepare_lock: tokio::sync::Mutex<()>,
     started_at: String,
+    env_remove: Vec<String>,
 }
 
 fn condition_name(condition: Condition) -> &'static str {
@@ -236,6 +244,7 @@ impl Shared {
             shutdown_done: watch::channel(false).0,
             prepare_lock: tokio::sync::Mutex::new(()),
             started_at: since,
+            env_remove: drivers.env_remove().to_vec(),
         }))
     }
 
@@ -483,6 +492,15 @@ impl Shared {
         Ok(self.statuses(waited))
     }
 
+    fn scrubbed(&self, mut command: LaunchCommand) -> LaunchCommand {
+        for key in &self.env_remove {
+            if !command.env_remove.contains(key) {
+                command.env_remove.push(key.clone());
+            }
+        }
+        command
+    }
+
     async fn prepare(
         &self,
         driver_name: &str,
@@ -495,7 +513,8 @@ impl Shared {
             .collect();
         let commands = driver.prepare(&services).map_err(|error| error.0)?;
         for command in commands {
-            self.run_prepare_command(driver_name, command).await?;
+            self.run_prepare_command(driver_name, self.scrubbed(command))
+                .await?;
         }
         Ok(())
     }
@@ -928,7 +947,7 @@ impl Shared {
         stop: &mut watch::Receiver<bool>,
     ) -> RunEnd {
         let launch = match slot.driver.launch(&slot.name, &slot.spec) {
-            Ok(launch) => launch,
+            Ok(launch) => self.scrubbed(launch),
             Err(error) => {
                 self.note(slot, &format!("could not start: {}", error.0));
                 return RunEnd::Failed(error.0);
@@ -1008,7 +1027,7 @@ impl Shared {
                 (Some(health), Some(deadline)) => {
                     health::wait_healthy(
                         health,
-                        &launch.env,
+                        &launch,
                         deadline,
                         matcher.as_ref().map(|matcher| matcher.subscribe()),
                     )
@@ -1090,30 +1109,23 @@ impl Shared {
 
     async fn stop_process(&self, slot: &Slot, child: &mut Child, pgid: i32) {
         let grace = slot.spec.stop.timeout();
-        let mut stopper = None;
-        let wait_for = match slot.driver.stop(&slot.name, &slot.spec) {
+        match slot.driver.stop(&slot.name, &slot.spec) {
             StopAction::Signal(signal) => {
                 self.note(slot, &format!("stopping with {}", signal.name()));
                 if let Err(error) = process::signal_group(pgid, process::signal_number(signal)) {
                     self.note(slot, &format!("sending {} failed: {error}", signal.name()));
                 }
-                grace
+                self.wait_or_kill(slot, child, pgid, grace).await;
             }
             StopAction::Command(command) => {
-                self.note(slot, &format!("stopping with `{}`", command.argv.join(" ")));
-                match process::spawn(&command, false) {
-                    Ok(process) => {
-                        stopper = Some(process);
-                        grace + COMMAND_STOP_GRACE
-                    }
-                    Err(error) => {
-                        self.note(slot, &format!("could not run the stop command: {error}"));
-                        let _ = process::signal_group(pgid, libc::SIGTERM);
-                        grace
-                    }
-                }
+                self.stop_with_command(slot, child, pgid, self.scrubbed(command), grace)
+                    .await;
             }
-        };
+        }
+        let _ = process::signal_group(pgid, libc::SIGKILL);
+    }
+
+    async fn wait_or_kill(&self, slot: &Slot, child: &mut Child, pgid: i32, wait_for: Duration) {
         if timeout(wait_for, child.wait()).await.is_err() {
             self.note(
                 slot,
@@ -1125,12 +1137,103 @@ impl Shared {
             let _ = process::signal_group(pgid, libc::SIGKILL);
             let _ = child.wait().await;
         }
-        let _ = process::signal_group(pgid, libc::SIGKILL);
-        if let Some(mut stopper) = stopper {
-            let _group = GroupKiller(stopper.id().map(|pid| pid as i32));
-            if timeout(COMMAND_STOP_GRACE, stopper.wait()).await.is_err() {
-                let _ = stopper.start_kill();
+    }
+
+    async fn terminate(&self, slot: &Slot, child: &mut Child, pgid: i32, grace: Duration) {
+        if let Err(error) = process::signal_group(pgid, libc::SIGTERM) {
+            self.note(slot, &format!("sending SIGTERM failed: {error}"));
+        }
+        self.wait_or_kill(slot, child, pgid, grace).await;
+    }
+
+    async fn stop_with_command(
+        &self,
+        slot: &Slot,
+        child: &mut Child,
+        pgid: i32,
+        command: LaunchCommand,
+        grace: Duration,
+    ) {
+        let shown = command.argv.join(" ");
+        self.note(slot, &format!("stopping with `{shown}`"));
+        let stopper = match process::spawn(&command, true) {
+            Ok(stopper) => stopper,
+            Err(error) => {
+                self.note(
+                    slot,
+                    &format!("could not run the stop command: {error}; sending SIGTERM"),
+                );
+                self.terminate(slot, child, pgid, grace).await;
+                return;
             }
+        };
+        let _stopper_group = GroupKiller(stopper.id().map(|pid| pid as i32));
+        let mut finished = tokio::spawn(stopper.wait_with_output());
+        let deadline = Instant::now() + grace + COMMAND_STOP_GRACE;
+        let raced = tokio::select! {
+            biased;
+            _ = child.wait() => StopRace::Exited,
+            joined = &mut finished => StopRace::Finished(joined.ok().and_then(Result::ok)),
+            _ = sleep_until(deadline) => StopRace::TimedOut,
+        };
+        match raced {
+            StopRace::Exited => {
+                if let Ok(joined) = timeout(COMMAND_STOP_GRACE, &mut finished).await {
+                    if let Some(output) = joined.ok().and_then(Result::ok) {
+                        self.note_stop_output(slot, &output);
+                    }
+                } else {
+                    finished.abort();
+                }
+            }
+            StopRace::Finished(None) => {
+                self.note(
+                    slot,
+                    "the stop command could not be waited for; sending SIGTERM",
+                );
+                self.terminate(slot, child, pgid, grace).await;
+            }
+            StopRace::Finished(Some(output)) => {
+                self.note_stop_output(slot, &output);
+                if !output.status.success() {
+                    self.note(
+                        slot,
+                        &format!(
+                            "the stop command {}; sending SIGTERM",
+                            process::describe_exit(output.status)
+                        ),
+                    );
+                    self.terminate(slot, child, pgid, grace).await;
+                } else if timeout(STOP_COMMAND_DRAIN, child.wait()).await.is_err() {
+                    self.note(
+                        slot,
+                        &format!(
+                            "still running {} after the stop command finished; sending SIGTERM",
+                            humantime::format_duration(STOP_COMMAND_DRAIN)
+                        ),
+                    );
+                    self.terminate(slot, child, pgid, grace).await;
+                }
+            }
+            StopRace::TimedOut => {
+                finished.abort();
+                self.note(
+                    slot,
+                    &format!(
+                        "still running after {}; sending SIGKILL",
+                        humantime::format_duration(grace + COMMAND_STOP_GRACE)
+                    ),
+                );
+                let _ = process::signal_group(pgid, libc::SIGKILL);
+                let _ = child.wait().await;
+            }
+        }
+    }
+
+    fn note_stop_output(&self, slot: &Slot, output: &std::process::Output) {
+        let tail = crate::drivers::output_tail(output);
+        for line in tail.lines() {
+            self.note(slot, &format!("stop command: {line}"));
         }
     }
 

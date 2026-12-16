@@ -26,6 +26,21 @@ jobs:
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Pull Compose test images
+        if: runner.os == 'Linux'
+        run: |
+          for image in postgres:16 redis:7; do
+            for attempt in 1 2 3 4 5; do
+              if docker pull "mirror.gcr.io/library/$image"; then
+                break
+              fi
+              if [ "$attempt" = 5 ]; then
+                exit 1
+              fi
+              sleep 15
+            done
+            docker tag "mirror.gcr.io/library/$image" "$image"
+          done
       - name: Test
         run: cargo test --workspace
       - name: No comments

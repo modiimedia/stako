@@ -70,7 +70,7 @@ Durations, such as `interval`, `timeout` and `stop.timeout`, are a whole number 
 | `port` | integer | — | Shorthand for `ports: { main: <port> }`. From 1 to 65535. |
 | `ports` | map | — | Port name → the port to use in the default stack. Port names follow the same rules as `name`. See [Ports](#ports). |
 | `url` | string | — | This service's address, for others to reference as `{{ <service>.url }}`. |
-| `env` | map | — | Extra variables for this service, on top of the top-level `env`. |
+| `env` | map | — | Extra variables for this service, on top of the top-level `env`. Not allowed on `compose:` services. |
 | `after` | map or list | — | What must be true before this service starts. See [Dependencies](#dependencies). |
 | `health` | object | — | How to tell the service is ready. Not allowed on tasks. See [Health checks](#health-checks). |
 | `restart` | `on-failure`, `always` or `never` | `on-failure` for services, `never` for tasks | When to restart the service after it exits. |
@@ -290,14 +290,16 @@ profiles:
 ```yaml
 compose:
   file: docker-compose.yml        # required: a file, or a list of files
-  command: docker compose         # the default; or: podman compose, nerdctl compose
+  command: docker compose         # the default
 ```
+
+`command` can be any command that accepts Docker Compose v2's commands and flags: `-p`, `-f`, `up --no-start --no-deps`, `up --no-deps --no-log-prefix --no-color --exit-code-from`, `stop -t`, and `down -v --remove-orphans` by project name alone, without a Compose file, which is how stako removes a stack. stako is tested with Docker Compose only; other implementations, such as `podman compose` or `nerdctl compose`, work only as far as they accept the same.
 
 File paths are relative to the manifest and can't contain `:`, because `COMPOSE_FILE` separates files with it.
 
 Each stack is its own Compose project, named `stako-<stack id>`, so named volumes and networks belong to the stack. stako's own `after` and `health` decide start order, not Compose's `depends_on`.
 
-Compose interpolates the stack's top-level `env` into the Compose file. Each `compose:` service runs attached, on its own:
+Compose interpolates the stack's top-level `env` into the Compose file. Every Compose command stako runs gets the same environment: the top-level `env` plus the built-in variables. A `compose:` service can't set its own `env`, because a variable that only some Compose commands saw would interpolate the file differently and make Compose recreate the container. Each `compose:` service runs attached, on its own:
 
 ```bash
 docker compose up --no-deps --no-log-prefix --no-color --exit-code-from postgres postgres
@@ -327,7 +329,7 @@ api:
       run: ["{{ self.artifact }}", "--use-io-uring"]
 ```
 
-Platforms are `macos` and `linux`. In v0.1 a platform block may only set `run`, `cwd` and `env`. The block for the current platform is merged into the service: `env` is merged key by key, and `run` and `cwd` replace the base value. A block can only replace `run` on a service that sets `run`, and a `compose:` service can't set `cwd` in one.
+Platforms are `macos` and `linux`. In v0.1 a platform block may only set `run`, `cwd` and `env`. The block for the current platform is merged into the service: `env` is merged key by key, and `run` and `cwd` replace the base value. A block can only replace `run` on a service that sets `run`, and a `compose:` service can't set `cwd` or `env` in one.
 
 Both blocks are checked for unknown fields and unknown references on every platform, so a typo in the `linux` block is caught on a Mac.
 
@@ -339,7 +341,7 @@ A manifest fails to load if:
 - a required field is missing, a value has the wrong type, or a field isn't known anywhere in the file, platform blocks included;
 - a name breaks the naming rules, a service is named `self`, `env`, `stack` or `manifest`, or a variable name is invalid or is one stako sets itself;
 - a service has no driver, or both `run` and `compose`;
-- a `compose:` service is used without a top-level `compose`, or sets `build`, `artifact`, `cwd` or `stop.signal`, or a platform block sets `run` on a service without `run`;
+- a `compose:` service is used without a top-level `compose`, or sets `build`, `artifact`, `cwd`, `env` (also in a platform block) or `stop.signal`, or a platform block sets `run` on a service without `run`;
 - a command is empty or has an unclosed quote;
 - a value is empty where text is expected;
 - a service sets both `port` and `ports`;

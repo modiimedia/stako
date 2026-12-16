@@ -24,6 +24,7 @@ impl ServiceDriver for RunDriver {
             argv: argv.clone(),
             cwd: cwd.into(),
             env: service.env.clone(),
+            env_remove: Vec::new(),
         })
     }
 }

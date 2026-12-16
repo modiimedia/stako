@@ -1,3 +1,4 @@
+mod compose;
 mod run;
 
 use std::collections::BTreeMap;
@@ -6,6 +7,11 @@ use std::sync::Arc;
 
 use stako_manifest::{Driver, ResolvedService, ResolvedStack, Signal};
 
+pub(crate) use compose::output_tail;
+pub use compose::{
+    COMPOSE_VARIABLE_PREFIX, ComposeDriver, DEFAULT_COMPOSE_COMMAND, TEARDOWN_DIR,
+    remove_compose_project,
+};
 pub use run::RunDriver;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,6 +19,7 @@ pub struct LaunchCommand {
     pub argv: Vec<String>,
     pub cwd: PathBuf,
     pub env: BTreeMap<String, String>,
+    pub env_remove: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,15 +55,27 @@ pub trait ServiceDriver: Send + Sync + 'static {
 pub struct Drivers {
     run: Arc<dyn ServiceDriver>,
     compose: Arc<dyn ServiceDriver>,
+    env_remove: Vec<String>,
 }
 
 impl Drivers {
     pub fn for_stack(stack: &ResolvedStack) -> Drivers {
-        let _ = stack;
+        let (compose, env_remove): (Arc<dyn ServiceDriver>, Vec<String>) = match &stack.compose {
+            Some(compose) => (
+                Arc::new(ComposeDriver::new(compose, &stack.client_env)),
+                compose::inherited_compose_variables(),
+            ),
+            None => (Arc::new(NoComposeProject), Vec::new()),
+        };
         Drivers {
             run: Arc::new(RunDriver),
-            compose: Arc::new(ComposeUnavailable),
+            compose,
+            env_remove,
         }
+    }
+
+    pub fn env_remove(&self) -> &[String] {
+        &self.env_remove
     }
 
     pub fn for_service(&self, service: &ResolvedService) -> Arc<dyn ServiceDriver> {
@@ -67,16 +86,16 @@ impl Drivers {
     }
 }
 
-struct ComposeUnavailable;
+struct NoComposeProject;
 
-impl ServiceDriver for ComposeUnavailable {
+impl ServiceDriver for NoComposeProject {
     fn name(&self) -> &'static str {
         "compose"
     }
 
     fn launch(&self, name: &str, _: &ResolvedService) -> Result<LaunchCommand, DriverError> {
         Err(DriverError(format!(
-            "service `{name}` uses `compose:`, which this build of stako cannot run yet"
+            "service `{name}` uses `compose:`, but the manifest has no `compose` section"
         )))
     }
 }
