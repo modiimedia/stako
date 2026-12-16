@@ -1,0 +1,385 @@
+# stako design and plan
+
+> **Living document.** This is the plan for getting stako to a first usable version. It changes as we learn: decisions are recorded in the [decision log](#decision-log), and progress in [Status](#status).
+>
+> Last updated: 2026-12-16
+
+## Summary
+
+stako runs many isolated copies of a dev stack on one machine. Each copy, a **stack**, gets its own ports, data, containers, processes and logs, all derived from a single manifest. Agents and people can start stacks in parallel, run commands against a specific stack, and see who started each one and why.
+
+The first version, **v0.1**, has one job: prove that this works in real use. It covers the core loop (declare, start, use, stop, clean up) on macOS and Linux, and nothing beyond what that needs.
+
+## Problem
+
+Local dev setups usually assume one stack per machine. When several stacks run at once, for example two coding agents plus a person, they collide:
+
+- **Ports.** Two Postgres containers can't both listen on 5432.
+- **Data.** One stack's background workers act on rows another stack's tests created.
+- **Control plane.** A second `up` silently attaches to the first stack's supervisor and runs the wrong code.
+- **Names and paths.** Fixed container names, log files and job directories get overwritten.
+- **Binaries.** A rebuild for one stack swaps the binary under another.
+
+Port clashes are the visible symptom. Data and control-plane sharing cause the confusing failures, so isolating ports alone isn't enough.
+
+## Goals for v0.1
+
+1. **Isolation.** Any number of stacks from the same manifest run at once without sharing ports, data, containers, processes, logs or binaries.
+2. **One source of truth.** Every service's ports, dependencies, health check and addresses are declared once, in `stako.yaml`.
+3. **Commands against a stack.** `stako <stack> exec -- <cmd>` runs any local command with that stack's addresses.
+4. **Throwaway stacks.** `stako run -- <cmd>` starts a stack, runs a command against it, and always tears it down.
+5. **Ownership.** Every stack records its owner, purpose and labels. Agents can find their own stacks, and changing someone else's needs `--force`.
+6. **Cleanup.** Stacks whose supervisor died, or that sat idle too long, can be found and removed.
+7. **macOS and Linux**, with the same behaviour on both.
+8. **The default stack is unchanged.** A stack started with `--default-ports` uses each service's usual ports, so adopting stako doesn't change anyone's normal workflow.
+9. **Agent-friendly.** Every command has `--json` output, no command hangs a caller that captures its output, and errors say what to do next.
+
+## Non-goals for v0.1
+
+- A Kubernetes driver, warm pools, data snapshots, imports and exports between manifests, per-stack hostnames.
+- A lint for hard-coded ports.
+- Ongoing health monitoring. Health checks only decide when a service is ready.
+- Memory reporting per stack.
+- A TUI, Windows support, or running across machines.
+- Automatically stopping stacks when their owner's process exits. v0.1 only reports idle and crashed stacks; `prune` removes them.
+- Isolating build caches. Builds are the user's; stako only pins what a stack runs.
+- Caring how a stack's source got there: worktrees, clones and test runners are all the same to stako.
+
+Each of these is worth revisiting once v0.1 has been used for real. See [After v0.1](#after-v01).
+
+## Concepts
+
+| Term | Meaning |
+|---|---|
+| **Manifest** | `stako.yaml`: the services, their ports, health checks, dependencies and environment. Specified in [manifest.md](manifest.md). |
+| **Stack** | One running copy of a manifest. It has an ID, a name, a set of ports, a state directory and one supervisor. |
+| **Source directory** | The directory a stack was started from. Its manifest, as it was at `up`, is what the stack runs. |
+| **Port block** | A range of 100 ports leased to one stack from the machine-wide pool. |
+| **Default stack** | A stack started with `--default-ports`, which uses the manifest's declared ports. |
+| **Registry** | The machine-wide record of every stack. |
+| **Supervisor** | The background process that runs one stack's services. |
+| **Owner** | Who started a stack: `$STAKO_OWNER`, or the OS user if that isn't set. |
+| **Labels** | `key=value` pairs on a stack. `purpose` is a built-in label, set with `--purpose`. |
+
+## How it works
+
+### Architecture
+
+```
+  stako CLI ──────────────► registry.json   (changed only while holding registry.lock)
+      │                        every stack: id, name, ports, owner, labels, paths
+      │ Unix socket
+      ▼
+  supervisor (one per stack, detached, holds the stack's supervisor.lock)
+      ├── run driver ──────► host processes (own process groups)
+      ├── compose driver ──► docker compose, one service each, own project
+      ├── health checks
+      └── logs ────────────► <stack dir>/logs/<service>.log
+```
+
+There is one binary, `stako`. It acts as the CLI, and as a stack's supervisor when started with a hidden `stako __supervise <id>` command. Drivers implement one shared trait, so the Compose driver and any later driver plug in without changing the supervisor's core.
+
+### State on disk
+
+| What | Where |
+|---|---|
+| State root | `$STAKO_HOME`, default `~/.local/state/stako` on both platforms |
+| Registry | `<root>/registry.json`, plus `<root>/registry.lock`, which is never replaced |
+| Stack directory | `<root>/stacks/<id>/`: manifest snapshot, resolved env, logs, pinned artifacts, `supervisor.lock`, `processes.json`, `last_activity` |
+| Machine config | `~/.config/stako/config.toml`, optional. See [Machine config](#machine-config). |
+| Supervisor sockets | `$XDG_RUNTIME_DIR/stako/` on Linux, falling back to `/tmp/stako-<uid>/`; `/tmp/stako-<uid>/` on macOS. If `$STAKO_HOME` is set, the directory name gets a short hash of it, so isolated test setups don't share sockets. |
+
+**The registry** is only read and written while holding an exclusive lock on `registry.lock`. Writes go to a temporary file, are flushed, then renamed over `registry.json`. Locking a separate file matters: renaming over a locked file would let two processes each believe they hold the lock.
+
+**Socket directories** in `/tmp` are created with mode `0700`, and stako refuses to use one that is a symlink, isn't owned by the current user, or is readable by others. Socket paths are kept under 104 bytes, the macOS limit.
+
+### The registry
+
+Each stack's entry holds everything commands need, so they work from any directory:
+
+| Field | Meaning |
+|---|---|
+| `id` | Generated, 8 lowercase letters and digits. |
+| `name` | Unique on the machine. See naming rules below. |
+| `manifest_name`, `manifest_path`, `source_dir` | Where the stack came from. |
+| `profile` | The profile it was started with, if any. |
+| `ports` | Every port the stack holds: service, port name and number. |
+| `default_ports` | Whether it holds the manifest's declared ports. |
+| `compose_project`, `compose_files`, `compose_command` | For cleanup, even if the source directory is gone later. |
+| `owner`, `labels`, `created_at` | Ownership and metadata. |
+
+**Stack names** are lowercase letters, digits and `-`, start with a letter, and are at most 63 characters. They can't be the name of any stako command, global or per-stack. A name stays taken until its stack is removed, including while the stack is crashed. If `up --name` is given a name in use, it fails and says which stack holds it.
+
+The Compose project is always `stako-<id>`, never derived from the name, so it is always a valid project name.
+
+**Stack state** isn't stored; it's worked out when needed:
+
+| State | Meaning |
+|---|---|
+| `starting` | `up` is building or starting services. |
+| `running` | Every started service is running, and every health check has passed. |
+| `degraded` | A service has exited and isn't being restarted, or is restarting after a crash. |
+| `stopping` | `down` is in progress. |
+| `crashed` | The supervisor is gone but the stack wasn't removed. |
+
+### Liveness
+
+A stack's supervisor holds an exclusive lock on its `supervisor.lock` for as long as it runs. `stako up` takes that lock first and hands it to the supervisor, so a stack is never without it while starting. The operating system releases the lock when the holder dies, even from `SIGKILL`, so a stack is `crashed` exactly when its lock can be taken. That avoids trusting process IDs, which get reused. Commands that only read, like `stako ls`, never change the registry.
+
+### Ports
+
+- The pool is **20000–32767** by default, in blocks of 100, which gives up to 127 stacks per machine.
+- Every port any stack holds is recorded in the registry. A block lease, or a `--default-ports` claim, is refused if it overlaps a port held by **any** stack on the machine, from any manifest.
+- Inside a block, ports are numbered by service name, then port name. A stack's ports are fixed for its lifetime and stored in its registry entry.
+
+#### Ports that something else holds
+
+stako doesn't own the machine's ports, so it has to work around three kinds of other users.
+
+**The operating system's ephemeral range.** Outgoing connections borrow ports from it, so a port in that range can be taken at any moment. Linux defaults to 32768–60999 and macOS to 49152–65535, but both can be changed. stako reads the current range when it allocates (`/proc/sys/net/ipv4/ip_local_port_range` on Linux, the `net.inet.ip.portrange.first` and `.last` sysctls on macOS) and never leases a block that overlaps it. If the pool and the range overlap, `stako ls` and `stako validate` say so and suggest a different pool.
+
+**Programs that are already listening.** Before leasing a block, stako tries binding every port in it on `127.0.0.1`, `::1` and `0.0.0.0`, and skips the whole block if any port is taken. This catches anything running at that moment, including ports published by Docker containers that aren't stako's.
+
+**Programs that listen later, or on fixed well-known ports.** A program that starts after a block was leased can still take one of its ports. The common culprits are known, so some ports are excluded from every block:
+
+- a built-in list of well-known dev ports inside the pool, such as MongoDB's 27017–27019 and Steam's local streaming ports 27036–27037. The list is kept short and grows as real use finds more;
+- the user's own list, in the machine config file (below).
+
+A block containing an excluded port is skipped entirely, so positions inside blocks stay consistent.
+
+**When a port is taken anyway**, the service that can't bind fails to start, and stako says which port it was and which process holds it, using `lsof` on macOS and `ss` on Linux. stako doesn't move a running stack to new ports, because other services already have the old ones in their environment. Running `stako up` again leases a different block.
+
+**Default ports** can't be moved, so `--default-ports` fails straight away if any is taken, naming the process that holds it. For holders that are part of the OS, the error also says how to free the port. The most common one: on macOS, the AirPlay Receiver (shown as `ControlCenter`) holds ports 5000 and 7000, and can be turned off in System Settings → General → AirDrop & Handoff.
+
+#### Machine config
+
+Optional, in `~/.config/stako/config.toml` on both platforms (or `$STAKO_CONFIG`):
+
+```toml
+[ports]
+pool = "20000-32767"          # must not overlap the ephemeral range
+exclude = [24800, "28000-28010"]  # ports or ranges never leased
+```
+
+Changing the pool only affects stacks started afterwards.
+
+### Lifecycle of `stako up`
+
+1. Load and validate the manifest. Check the requested name is free.
+2. Run each distinct `build` command once, in the source directory. If one fails, stop: nothing has been leased yet.
+3. Holding `registry.lock`: lease ports, write the stack's entry, create its directory and take its `supervisor.lock`.
+4. Copy each `artifact` into the stack directory.
+5. Snapshot the manifest and write the resolved environment.
+6. Start the supervisor detached, in its own session, with stdin, stdout and stderr on `/dev/null` and its own diagnostics in `<stack dir>/supervisor.log`. It inherits the `supervisor.lock` and a startup pipe. It reports on the pipe once its socket is listening, or writes the reason and exits if it can't start.
+7. The supervisor starts services in dependency order. `up` reports progress on stderr until every started service is ready.
+8. Print the result: the stack's name and how to use it, or with `--json`, an object with `name`, `id`, `owner`, `ports`, `env` and the services' states on stdout.
+
+If a service fails to start, `up` prints the last 30 lines of its log, leaves the stack in place so it can be inspected, and exits non-zero. `stako <stack> down` removes it.
+
+If `up` is interrupted, it stops whatever it has started and releases the lease before exiting.
+
+### Supervisor
+
+- **Host processes** start in their own process group. Stopping sends the service's stop signal to the group, then `SIGKILL` after its timeout.
+- **Process records.** Every process group the supervisor starts is written to `processes.json` with the process's start time and the machine's boot ID. Cleanup only signals a group whose leader still has the same start time and the machine hasn't rebooted, so a reused process ID is never killed by mistake.
+- **Compose services.**
+  - Before starting any, the supervisor runs `<compose> create` once for all the stack's selected Compose services, so concurrent starts don't race to create the project's network.
+  - Each service then runs attached: `<compose> up --no-deps --no-log-prefix --no-color --exit-code-from <svc> <svc>`.
+  - Stopping runs `<compose> stop -t <timeout> <svc>`.
+  - Every Compose command gets the stack's resolved environment, so `${VAR:?}` in the Compose file resolves.
+  - Removing a stack runs `<compose> -p stako-<id> down -v`, which needs no Compose file, so cleanup still works after the source directory is deleted.
+- **Order.** Services start once their `after` conditions hold, and stop in reverse order.
+- **Health checks** run until they pass once, or until their timeout. There is no ongoing monitoring in v0.1.
+- **Failure.** If a task exits non-zero, a health check times out, or a service with `restart: never` exits before it's ready, nothing that waits on it starts, and `up` fails straight away.
+- **Restarts.** A service that exits is restarted according to its `restart` policy, with backoff from 1 to 30 seconds. Automatic restarts never rebuild.
+- **Logs.** Each service's stdout and stderr go to its own file, each line prefixed with an RFC 3339 UTC timestamp, rotated at 10 MB with three files kept. The CLI reads them directly from disk, so they're readable even after the supervisor crashes.
+- **API.** Newline-delimited JSON over the stack's Unix socket. Every message carries a protocol version. Requests: `status`, `start`, `stop`, `restart`, `follow_logs`, `shutdown`. If versions don't match, the CLI tells the user to restart the stack with the current stako.
+- **If the supervisor dies,** its services may keep running. `down` and `prune` on a crashed stack signal the recorded process groups (after the checks above) and run `<compose> -p stako-<id> down -v`.
+
+### Commands against a stack
+
+`exec` and `run` give the command the stack's top-level `env` from the manifest, plus the built-in variables (`STAKO_STACK`, `STAKO_STACK_ID`, `STAKO_STACK_DIR`, and `COMPOSE_PROJECT_NAME` and `COMPOSE_FILE` when the manifest uses Compose). Because `STAKO_STACK` is set, stako commands run inside `exec` target the same stack automatically.
+
+`exec` records activity, then replaces itself with the command, so signals, the terminal and the exit code behave exactly as if the command ran directly.
+
+`run` starts a stack, runs the command, then removes the stack. It forwards `SIGINT` and `SIGTERM` to the command, and removes the stack however the command ends. If the stack fails to start, `run` prints the failing service's last log lines, removes the stack (unless `--keep`), and exits non-zero without running the command.
+
+`env` prints `export NAME='value'` lines, quoted safely for POSIX shells, or JSON with `--json`.
+
+### Ownership and activity
+
+- `owner` comes from `$STAKO_OWNER`, falling back to the OS user. An agent harness sets it once, and every stack the agent starts is tagged.
+- `stop`, `start`, `restart` and `down` on a stack with a different owner need `--force`. The error names the owner and the stack's purpose.
+- `prune` only touches the caller's own stacks unless given `--all-owners`.
+- Every command that targets a stack updates `<stack dir>/last_activity`. It's a separate file, so it doesn't need the registry lock. `stako ls` shows it, and `prune --idle <duration>` removes stacks idle for longer.
+
+## CLI for v0.1
+
+Commands that act on one stack take its name first: `stako <stack> <command>`. If the name is left out and `$STAKO_STACK` is set, that stack is used. Otherwise the command fails and lists running stacks.
+
+Agents often guess the other order (`stako logs my-stack`). When the first word is a stack command and the second is a stack name, the error says exactly what to type instead.
+
+### Global commands
+
+| Command | What it does |
+|---|---|
+| `stako up [--name N] [--profile P] [--default-ports] [--purpose TEXT] [-l k=v]… [--json]` | Start a stack and wait until it's ready. The name defaults to `<manifest name>-<4 random characters>`. |
+| `stako run [--profile P] [--keep] [--purpose TEXT] [-l k=v]… -- <cmd>` | Start a throwaway stack, run the command once it's ready, then remove the stack, even if the command fails or is interrupted. `--keep` leaves the stack running if starting it or the command fails. Exits with the command's exit code. |
+| `stako ls [--mine] [--here] [-l k=v]… [--json]` | List every stack on the machine: name, manifest, owner, state, age, last activity and purpose. `--here` limits it to the current manifest. |
+| `stako prune [--idle DURATION] [--all-owners] [--dry-run] [--json]` | Remove your crashed stacks, and with `--idle`, your idle ones. |
+| `stako validate [--json]` | Check the manifest, and print the services, ports and environment an example stack would get. |
+| `stako schema` | Print the manifest's JSON Schema, for editor support. |
+
+### Stack commands
+
+| Command | What it does |
+|---|---|
+| `stako <stack> status [--json]` | The stack's state, and each service's state, PID and ports. |
+| `stako <stack> exec -- <cmd>` | Run a local command with the stack's environment. |
+| `stako <stack> env [--json]` | Print the stack's environment. |
+| `stako <stack> logs [service] [--tail N] [--all] [-f] [--since DURATION]` | Show logs, merged by timestamp if no service is given. Shows the last 200 lines unless `--tail` or `--all` says otherwise. |
+| `stako <stack> restart <service> [--no-rebuild] [--force]` | Rebuild, re-pin and restart a service, waiting until it's ready. The build runs first; if it fails, nothing is stopped. |
+| `stako <stack> stop <service> [--force]`, `start <service> [--force]` | Stop or start one service. `start` waits until it's ready. |
+| `stako <stack> down [--force]` | Stop everything and remove the stack. |
+
+Every command that prints information takes `--json`. Progress messages go to stderr, and results to stdout.
+
+## Implementation
+
+### Language and libraries
+
+**Rust**, for these reasons:
+- The people most likely to contribute first already write it.
+- serde and schemars turn the manifest types into a JSON Schema for free.
+- tokio covers processes, timers and sockets; `nix` covers signals and process groups.
+- It builds to a single binary for macOS and Linux.
+
+Expected crates: `clap`, `serde`, a maintained YAML library (`serde_yaml` is unmaintained; W1 picks one and records it here), `schemars`, `tokio`, `nix`, `fs4` (file locks), a small HTTP client for health checks, `regex`, `tracing`.
+
+### Repository layout
+
+A Cargo workspace, split so that separate agents can work in parallel without touching the same files:
+
+```
+crates/
+  stako-manifest/     types, YAML loading, validation, templates, JSON Schema
+  stako-state/        state paths, registry and locks, port allocation, stack directories
+  stako-supervisor/   driver trait, run driver, health checks, ordering, logs, socket API
+    src/drivers/compose.rs   the Compose driver
+  stako-cli/          the `stako` binary: argument parsing, commands, output
+examples/
+  shopfront/          a small runnable stack used by the end-to-end tests
+tests/
+  e2e/                scenario tests that run the real binary
+```
+
+### Testing
+
+- **Unit tests** in each crate.
+- **Integration tests** for the supervisor, using small fixture programs that sleep, crash, print readiness lines and serve HTTP.
+- **End-to-end tests** that run the `stako` binary against `examples/` manifests, including the [validation scenarios](#proving-it-works).
+- **CI** on Linux and macOS for every pull request. Docker-based tests run on Linux in CI and are run by hand on macOS until a macOS runner with Docker is set up.
+
+## Work plan
+
+Each workstream is sized for one agent and ends in a pull request to `master`. The project manager (Claude) writes the brief for each one, reviews every pull request against this document, and keeps [Status](#status) up to date.
+
+**Second-opinion reviews.** Changes to this document, and the pull requests for W1, W2, W3, W4 and W6, also get a read-only review from a model trained by a different team (currently Gemini, through the Antigravity CLI in plan mode). It catches things one model family consistently misses. Its findings are weighed like any reviewer's: the project manager decides which to act on and records design changes in the [decision log](#decision-log).
+
+| # | Workstream | Depends on | Done when |
+|---|---|---|---|
+| W0 | **Scaffolding.** The workspace and its four crates, CI on Linux and macOS (fmt, clippy, tests), `CONTRIBUTING.md`, and `examples/shopfront` made runnable: tiny Rust `api` and `worker` programs plus SQL migrations, so the example needs only Rust and Docker. | — | CI passes on both platforms, and the example's programs build. |
+| W1 | **Manifest.** Types for everything in [manifest.md](manifest.md), YAML loading with unknown fields rejected (platform blocks included), every validation rule, `{{ }}` templates resolved for a given set of ports and stack facts, profiles, platform merging, and the JSON Schema. | W0 | Every validation rule has a test. `examples/shopfront` loads, validates against the generated JSON Schema, and resolves both in full and with `--profile test`. Errors name the file, field and reason. |
+| W2 | **State and ports.** State paths and socket directories (with the safety checks), the registry entry format, `registry.lock`, port leasing with the machine-wide overlap and busy-port checks, the ephemeral range and exclusions, the machine config file, `--default-ports` claims with holder names and OS hints, stack directories, `supervisor.lock`, `processes.json` and liveness. | W0 | Many processes leasing at once never overlap. Tests cover default-port conflicts between two manifests, skipping busy and excluded blocks, a pool overlapping the ephemeral range, naming the process holding a port, and a killed lock holder being seen as crashed. |
+| W3 | **Supervisor.** The driver trait and run driver, process groups and process records, `after` ordering and failure, tasks, all four health checks with attempt limits, restart policies with backoff, logs with timestamps and rotation, the socket API with version checks, the startup pipe, orderly shutdown. | W1, W2 | Integration tests on both platforms cover start order, tasks, a failing dependency stopping `up`, each health check, crash restarts, log rotation, a version mismatch, and cleaning up after the supervisor is killed with `SIGKILL`. |
+| W4 | **Compose driver.** `create` before start, attached runs with the flags above, `stop -t`, `down -v` by project, environment for every Compose command, cleanup after a crash or a deleted source directory. Works through the driver trait, with no CLI changes. | W3 | Two stacks from `examples/shopfront` run Postgres side by side, and a row written in one isn't visible in the other. A stack whose supervisor was killed, and whose source directory was deleted, is fully removed by `prune`. |
+| W5 | **CLI.** Every command in [CLI for v0.1](#cli-for-v01) except rebuilding: name resolution and `$STAKO_STACK`, the wrong-order hint, owners, labels and `--force`, `--json`, `exec`, `env` quoting, `run` with signal forwarding and guaranteed removal, `logs` from disk, `ls`, `prune` with its ownership rule. | W3 | End-to-end tests for every command pass against stacks of host processes. |
+| W6 | **Builds and artifacts.** Running each distinct build once before leasing, numbered artifact copies with copy-on-write and permissions kept, removing old copies, and `restart` rebuilding by default. | W5 | A build in one checkout never changes another stack's binary, even after a crash restart. A broken build leaves the running service untouched. `--no-rebuild` keeps the same copy. Two services sharing a build command run it once. |
+| W7 | **Validation.** The scenarios below with `examples/shopfront` and then with a real project, the measurements, docs updated to match what was built, and a first release. | W4, W6 | Every scenario passes on Linux and macOS, and the measurements are recorded in this document. |
+
+W1 and W2 run at the same time after W0. W4 and W5 run at the same time after W3. W4 only adds a driver behind the shared trait, so the two don't touch the same files.
+
+## Proving it works
+
+v0.1 is done when these scenarios work on both Linux and macOS, first with `examples/shopfront`, then with one real multi-service project.
+
+1. **Two agents and a person.** A person runs the default stack. Two agents, each with its own `STAKO_OWNER`, start their own stacks and run tests and requests against them. No stack sees another's data, ports, logs or binaries.
+2. **Comparing two checkouts.** One agent starts a stack from a base checkout and one from a changed checkout, then runs the same benchmark against both.
+3. **Parallel throwaway stacks.** Four `stako run --profile test -- <tests>` at once, all passing, with nothing left behind afterwards.
+4. **Crash and cleanup.** Kill a supervisor with `SIGKILL`. `stako ls` shows the stack as crashed, and `stako prune` removes its processes, containers and volumes.
+5. **Protection.** One owner's `down` on another owner's stack fails without `--force`, the error says whose stack it is and why it exists, and `prune` leaves other owners' stacks alone.
+6. **Rebuilds.** Change code in one checkout and `restart` a service there. That stack runs the new code, and other stacks keep the old binary. A broken build leaves the running service untouched.
+7. **Agents capturing output.** `out=$(stako up --json)` returns as soon as the stack is ready, and the JSON has everything needed to use it.
+
+For the real project, we'll also record:
+- the time from `up` to ready, for the full stack and for a test profile
+- memory per stack, measured by hand
+- how many stacks fit comfortably on a typical developer machine on each platform
+
+## Risks and open questions
+
+| Risk or question | Plan |
+|---|---|
+| Docker Desktop runs every container in one VM with a fixed memory limit, which may cap stacks per Mac well below the machine's RAM. | Measure it with the real project. Document the setting. Try lighter backends such as OrbStack or Colima. |
+| A program can take a leased port after the lease, even with the checks above. | Report which port and which process. `up` again leases a different block. Watch for repeat offenders in real use and add them to the built-in exclusions. |
+| Many stacks building at once wait on each other's build locks (for example cargo's). | Accept it for v0.1: it costs time, not correctness. |
+| Browsers share cookies across ports on `localhost`, so logging in to one stack can log you out of another. | Out of scope for v0.1. Per-stack hostnames are the planned fix. |
+| On macOS, `localhost` can resolve to `::1` first and stall clients of IPv4-only services. | Use `127.0.0.1` in examples and docs. |
+| Compose's flags and output differ between Docker Compose, Podman Compose and nerdctl. | v0.1 tests only Docker Compose. Others are best effort. |
+| Docker's default address pool allows about 31 networks, and each stack's Compose project takes one. | Document it. If the real project hits it, add a check to `validate` or a `doctor` command. |
+
+## After v0.1
+
+Candidates, ordered by how much they'll matter once v0.1 is in use. We'll reorder them based on what real use shows.
+
+1. A lint for hard-coded ports, to catch addresses that bypass the manifest.
+2. Stopping stacks automatically when their owner is gone or idle too long.
+3. Data snapshots, so new stacks skip slow migrations.
+4. `adopt`, to hand a stack to a new owner.
+5. A `wait` command, and ongoing health monitoring.
+6. Warm pools for instant throwaway stacks.
+7. Per-stack hostnames, for browser cookies.
+8. Memory reporting per stack.
+9. Imports and exports between manifests.
+10. A Kubernetes driver.
+
+## Decision log
+
+| Date | Decision | Why |
+|---|---|---|
+| 2026-12-16 | Rust | Contributors already know it; serde and schemars give a JSON Schema for free; single binary for both platforms. |
+| 2026-12-16 | stako runs its own supervisor instead of wrapping another process manager | Knowing exactly which processes belong to a stack is what makes status, cleanup and pinning reliable. |
+| 2026-12-16 | Stacks get different ports on the host, not separate network namespaces | Network namespaces don't exist on macOS, and both platforms must behave the same. |
+| 2026-12-16 | Ports are leased from a machine-wide pool, not derived from a hash | Hashing collides; leasing never does. |
+| 2026-12-16 | Addresses reach programs only through environment variables declared in the manifest, with no automatic port variables | Every variable a stack uses can be found in the manifest. |
+| 2026-12-16 | Stacks aren't tied to git worktrees | How a stack's source got there is the caller's business. |
+| 2026-12-16 | `restart` rebuilds by default; `--no-rebuild` opts out; crash restarts never rebuild | Restarting without new code is a silent failure; a slow or failed build is a visible one. |
+| 2026-12-16 | `purpose` is a built-in label | One mechanism for all stack metadata. Revisit after v0.1. |
+| 2026-12-16 | `stako run` always removes its stack (`--keep` to keep it on failure) | Throwaway is the point of `run`; an extra flag would be forgotten. |
+| 2026-12-16 | "stack" is the only term for one running copy | Mixing "stack" and "instance" confused earlier drafts. |
+| 2026-12-16 | Design changes and core pull requests get a second review from a different model family | Reviewers from one model family share blind spots. |
+| 2026-12-16 | The registry is locked through a separate `registry.lock` | Locking a file that is then renamed over lets two processes hold "the" lock at once. (Gemini review) |
+| 2026-12-16 | A stack is alive exactly when its `supervisor.lock` is held; read-only commands never change the registry | Process IDs get reused; locks are released by the OS when the holder dies. (Gemini review) |
+| 2026-12-16 | Templates use `{{ … }}`, not `{ … }` | Single braces collided with JSON and GraphQL bodies, including our own example. (Gemini review) |
+| 2026-12-16 | No `stako.lock`; ports inside a block follow sorted service and port names | A generated, committed file dirties every checkout an agent starts a stack from, and causes merge conflicts. Nothing should depend on a stack's port numbers anyway. (Gemini review) |
+| 2026-12-16 | Builds run before ports are leased | Builds don't need ports, and an interrupted build then leaks nothing. (Gemini review) |
+| 2026-12-16 | Artifacts are copied to numbered paths, never overwritten | Overwriting a running executable fails on Linux and can get processes killed on macOS. (Gemini review) |
+| 2026-12-16 | Health checks only decide readiness in v0.1; `wait` is deferred | Ongoing checks took no action in v0.1, and `up`, `start` and `restart` already wait. (Gemini review) |
+| 2026-12-16 | `stako ls` shows every stack on the machine; `prune` only touches your own unless told otherwise | Agents working across several projects shouldn't miss stacks, or delete other people's. (Gemini review) |
+| 2026-12-16 | `--default-ports` conflicts are checked across every stack on the machine | Two manifests can declare the same port. (Gemini review) |
+| 2026-12-16 | Blocks avoid the OS's ephemeral range as configured, well-known dev ports and user exclusions; a stack never moves to new ports once started | The OS and other programs take ports stako can't predict. Moving a running stack would leave services with stale addresses. |
+
+## Status
+
+| Workstream | State | Pull request |
+|---|---|---|
+| W0 Scaffolding | not started | — |
+| W1 Manifest | not started | — |
+| W2 State and ports | not started | — |
+| W3 Supervisor | not started | — |
+| W4 Compose driver | not started | — |
+| W5 CLI | not started | — |
+| W6 Builds and artifacts | not started | — |
+| W7 Validation | not started | — |
+
+**Reviews:** the first draft of this document had a second-opinion review from Gemini on 2026-12-16. Every one of its 24 findings led to a change, some in a different form than suggested. The decision log marks the larger ones.

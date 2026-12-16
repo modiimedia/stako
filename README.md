@@ -42,7 +42,7 @@ services:
   postgres:
     compose: postgres
     port: 5432
-    health: { cmd: "pg_isready -h 127.0.0.1 -p {self.port} -U postgres" }
+    health: { cmd: docker compose exec -T postgres pg_isready -U postgres }
 
   migrate:
     kind: task
@@ -52,16 +52,16 @@ services:
   api:
     build: cargo build -p api
     artifact: target/debug/api
-    run: "{self.artifact}"
+    run: "{{ self.artifact }}"
     port: 4000
-    url: "http://127.0.0.1:{self.port}"
+    url: "http://127.0.0.1:{{ self.port }}"
     after: { migrate: completed }
     health: { http: /healthz }
 
 env:
-  POSTGRES_PORT: "{postgres.port}"
-  DATABASE_URL: "postgres://postgres:dev@127.0.0.1:{postgres.port}/shop"
-  API_URL: "{api.url}"
+  POSTGRES_PORT: "{{ postgres.port }}"
+  DATABASE_URL: "postgres://postgres:dev@127.0.0.1:{{ postgres.port }}/shop"
+  API_URL: "{{ api.url }}"
 
 profiles:
   test: [postgres, migrate]
@@ -92,7 +92,7 @@ stako fix-checkout restart api --no-rebuild   # same binary, fresh process
 stako fix-checkout logs api --since 5m
 
 # start a fresh stack, run a command, tear it down, even on failure
-stako run --rm --profile test -- cargo test -p worker
+stako run --profile test -- cargo test -p worker
 
 # see every stack on the machine, and who owns it
 stako ls
@@ -100,10 +100,10 @@ stako ls --mine
 ```
 
 ```
-NAME           OWNER              STATE      AGE   MEM    PURPOSE
-fix-checkout   agent:sess-a1b2    healthy    14m   1.1G   Fix checkout rounding
-run-x8p2       agent:sess-c3d4    running    40s   0.9G   e2e shard 3
-shopfront      alice              healthy    2m    1.0G   —
+NAME              MANIFEST    OWNER             STATE      AGE   ACTIVE   PURPOSE
+fix-checkout      shopfront   agent:sess-a1b2   running    14m   1m ago   Fix checkout rounding
+shopfront-k3x9    shopfront   agent:sess-c3d4   starting   40s   now      e2e shard 3
+shopfront         shopfront   alice             running    2m    2m ago   —
 ```
 
 ## What about VMs or cloud environments?
@@ -112,7 +112,7 @@ Giving each agent its own VM or cloud environment isolates agents from each othe
 
 - **Comparing changes.** Run the base branch and the changed branch side by side, then run the same requests, tests or benchmarks against both.
 - **Parallel tests.** Split an end-to-end suite into shards, each with its own fresh stack.
-- **Throwaway stacks.** Run unit tests against a clean stack with `stako run --rm` while a long-lived stack keeps running.
+- **Throwaway stacks.** Run unit tests against a clean stack with `stako run` while a long-lived stack keeps running.
 
 The two layers work together: a VM keeps one agent's work apart from everyone else's, and stako keeps stacks apart inside it.
 
@@ -129,6 +129,7 @@ stako feature exec -- cargo bench -p api
 
 - [The manifest (`stako.yaml`)](docs/manifest.md), draft schema
 - [Example: shopfront](examples/shopfront/)
+- [Design and plan for v0.1](docs/design.md)
 
 ## Non-goals
 

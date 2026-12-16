@@ -5,7 +5,9 @@ services:
       POSTGRES_PASSWORD: dev
       POSTGRES_DB: shop
     ports: ["127.0.0.1:${POSTGRES_PORT:?run via stako}:5432"]
-    volumes: [pgdata:/var/lib/postgresql/data]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./migrations:/migrations:ro
 
   redis:
     image: redis:7
