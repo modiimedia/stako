@@ -382,6 +382,7 @@ mod tests {
 
     #[test]
     fn creates_and_removes_a_stack() {
+        let _quiet = crate::test_support::no_children_spawning();
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::for_root(dir.path()).unwrap();
         let created = create_stack(&paths, &plan(23000), new_stack(Some("shop-one"))).unwrap();
@@ -481,6 +482,7 @@ mod tests {
 
     #[test]
     fn adopt_checks_the_file_and_keeps_the_lock() {
+        let _quiet = crate::test_support::no_children_spawning();
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::for_root(dir.path()).unwrap();
         let created = create_stack(&paths, &plan(25000), new_stack(None)).unwrap();
@@ -505,6 +507,7 @@ mod tests {
 
     #[test]
     fn liveness_check_does_not_release_the_holder() {
+        let _quiet = crate::test_support::no_children_spawning();
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::for_root(dir.path()).unwrap();
         let created = create_stack(&paths, &plan(26000), new_stack(None)).unwrap();
@@ -521,6 +524,7 @@ mod tests {
 
     #[test]
     fn concurrent_liveness_checks_agree_on_a_crashed_stack() {
+        let _quiet = crate::test_support::no_children_spawning();
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::for_root(dir.path()).unwrap();
         let created = create_stack(&paths, &plan(26000), new_stack(None)).unwrap();
@@ -566,6 +570,7 @@ mod tests {
 
     #[test]
     fn missing_stack_dir_is_crashed() {
+        let _quiet = crate::test_support::no_children_spawning();
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::for_root(dir.path()).unwrap();
         assert_eq!(liveness(&paths, "abcd1234").unwrap(), Liveness::Crashed);
