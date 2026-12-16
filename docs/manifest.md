@@ -240,7 +240,7 @@ health:
 | `cmd: <command>` | the command exits with status 0. It runs with the service's environment. |
 | `log: <pattern>` | a line of the service's output matches the regular expression. A pattern without templates is checked when the manifest loads. |
 
-A check runs until it passes once, then stops. In v0.1 there is no ongoing health monitoring: after that, `stako status` reports whether the process or container is still running.
+A check runs until it passes once, then stops. In v0.1 there is no ongoing health monitoring: after that, `stako status` reports whether the process or container is still running. If the service exits and is restarted, the check runs again for the new process.
 
 Attempts never overlap. Each `http`, `tcp` or `cmd` attempt is limited to `interval` or 5 seconds, whichever is longer, and a `cmd` that runs over is killed with its process group. A `log` check matches output from the current run of the service only, so it resets when the service restarts.
 
