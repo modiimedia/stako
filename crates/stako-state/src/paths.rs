@@ -112,6 +112,14 @@ impl Paths {
         Ok(self.stack_dir(id)?.join("last_activity"))
     }
 
+    pub fn artifacts_dir(&self, id: &str) -> Result<PathBuf> {
+        Ok(self.stack_dir(id)?.join("artifacts"))
+    }
+
+    pub fn artifacts_lock_path(&self, id: &str) -> Result<PathBuf> {
+        Ok(self.stack_dir(id)?.join("artifacts.lock"))
+    }
+
     pub fn socket_dir(&self) -> &Path {
         &self.socket_dir
     }

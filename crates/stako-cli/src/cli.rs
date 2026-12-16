@@ -61,9 +61,9 @@ pub enum Command {
     /// Show service logs, merged by time when no service is given.
     #[command(override_usage = "stako <STACK> logs [OPTIONS] [SERVICE]")]
     Logs(LogsArgs),
-    /// Restart services and wait until they're ready.
+    /// Rebuild services, pin new copies of their artifacts, restart them and wait until they're ready. If a build fails, nothing is stopped.
     #[command(override_usage = "stako <STACK> restart [OPTIONS] <SERVICE>...")]
-    Restart(ServicesArgs),
+    Restart(RestartArgs),
     /// Stop services. Only the named services stop: services that depend on them keep running.
     #[command(override_usage = "stako <STACK> stop [OPTIONS] <SERVICE>...")]
     Stop(ServicesArgs),
@@ -237,6 +237,23 @@ pub struct ServicesArgs {
     /// The services to act on.
     #[arg(required = true, value_name = "SERVICE")]
     pub services: Vec<String>,
+    /// Act on the stack even if someone else owns it.
+    #[arg(long)]
+    pub force: bool,
+    /// Print the services' states as JSON on stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `stako <stack> restart`.
+#[derive(Debug, Clone, Default, Args)]
+pub struct RestartArgs {
+    /// The services to restart.
+    #[arg(required = true, value_name = "SERVICE")]
+    pub services: Vec<String>,
+    /// Restart the same pinned copy without running the build.
+    #[arg(long)]
+    pub no_rebuild: bool,
     /// Act on the stack even if someone else owns it.
     #[arg(long)]
     pub force: bool,

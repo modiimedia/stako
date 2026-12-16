@@ -1,8 +1,10 @@
+use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use stako_manifest::ResolvedService;
 use stako_state::Paths;
 
 use crate::protocol::{
@@ -130,8 +132,17 @@ impl Client {
     }
 
     pub fn restart(&mut self, services: &[String]) -> Result<Vec<ServiceStatus>, ClientError> {
+        self.restart_with(services, BTreeMap::new())
+    }
+
+    pub fn restart_with(
+        &mut self,
+        services: &[String],
+        updates: BTreeMap<String, ResolvedService>,
+    ) -> Result<Vec<ServiceStatus>, ClientError> {
         self.done(&Request::Restart {
             services: services.to_vec(),
+            updates,
         })
     }
 

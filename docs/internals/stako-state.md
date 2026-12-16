@@ -20,7 +20,7 @@ Every function that builds a path from a stack id checks the id first (8 charact
 | `Paths::for_root(root)` | As if `STAKO_HOME=root`. Tests use it with a temporary directory. |
 | `Paths::with_socket_dir(root, dir)` | Both locations given explicitly. |
 | `root()`, `registry_path()`, `registry_lock_path()`, `stacks_dir()` | `<root>`, `<root>/registry.json`, `<root>/registry.lock`, `<root>/stacks`. |
-| `stack_dir(id)`, `supervisor_lock_path(id)`, `processes_path(id)`, `activity_path(id)` | `<root>/stacks/<id>/` and the files in it. They return `Result<PathBuf>` because they validate `id`. |
+| `stack_dir(id)`, `supervisor_lock_path(id)`, `processes_path(id)`, `activity_path(id)`, `artifacts_dir(id)`, `artifacts_lock_path(id)` | `<root>/stacks/<id>/` and the files in it. They return `Result<PathBuf>` because they validate `id`. |
 | `socket_dir()` | Where supervisor sockets live (see below). Not created. |
 | `ensure_socket_dir()` | Creates the socket directory with mode `0700` if needed, then checks it is safe. Call it before binding a socket. |
 | `socket_path(id)` | `<socket dir>/<id>.sock`. Fails with `Error::SocketPathTooLong` if the path is 104 bytes or more (`MAX_SOCKET_PATH_BYTES` is 103, leaving room for the NUL). |
@@ -179,6 +179,22 @@ If step 3 or 4 fails, the directory is removed and the original error is returne
 
 `remove_stack(&paths, id)` holds the registry lock, deletes the stack directory, then the entry, and returns the removed entry. It fails with `Error::StackNotFound` if there is no such entry. It does not check liveness: stop the supervisor, or take its lock with `try_lock_supervisor`, first. If removal is interrupted after the directory is gone, the entry remains and the stack shows as crashed, so `prune` finishes the job.
 
+## Pinned artifacts
+
+Each stack's copies of its build outputs live in `<stack dir>/artifacts/` (created with `ensure_private_dir`, mode `0700`), as `<service>.<n>`, numbered from 1.
+
+| Item | Purpose |
+|---|---|
+| `pin_artifact(&paths, id, service, source)` | Copies `source` (a file or a directory; a symbolic link is followed) to the next number, one more than the highest existing copy of that service. Never overwrites: the destination is created exclusively, and only if that top-level destination exists (a concurrent copy) is the next number tried; a collision inside a directory copy is an error. Numbers use `checked_add`. A directory that contains the stack's `artifacts` directory or the state root (after resolving symbolic links) is refused with `Error::ArtifactContainsState`. Returns `PinnedArtifact { service, number, path, method }`. A missing source gives `Error::ArtifactMissing`, something that is neither file nor directory `Error::ArtifactNotCopyable`, and a stack directory that doesn't exist `Error::StackNotFound`. A copy that fails halfway is removed. |
+| `pin_artifact_with(…, CloneMode)` | The same with `CloneMode::Auto` (copy-on-write where possible, the default) or `CloneMode::Never` (always an ordinary copy; for tests). |
+| `copy_artifact(source, destination, CloneMode) -> io::Result<CopyMethod>` | The copy on its own. `CopyMethod::Cloned` when every file was cloned, otherwise `Copied`. |
+| `remove_artifact_copy(path)` | Deletes one copy, file or directory, first giving every directory in it owner write and search. |
+| `artifact_copies(&paths, id, service)` | The service's copies as `ArtifactCopy { number, path }`, sorted by number. Names that aren't `<service>.<digits>` are ignored, so `api` never sees `api-v2.1`. |
+| `remove_old_copies(&paths, id, service, current)` | Deletes every copy of the service except `current` and the highest-numbered copy below it, and returns what it deleted. If `current` isn't one of the copies, it deletes nothing. |
+| `lock_artifacts(&paths, id) -> ArtifactsLock` | A blocking exclusive `flock` on `<stack dir>/artifacts.lock`, held until the guard drops. `restart` holds it while it builds, copies, restarts and cleans up. Fails with `Error::StackNotFound` if the stack directory is gone (it never recreates it), including when it was removed while the caller waited: after the lock is taken, the lock file must still be the one at the path. |
+
+Files are copied with copy-on-write first: `clonefile(2)` on macOS (which also copies the mode), the `FICLONE` ioctl into a new file on Linux. Any failure other than "already exists" falls back to an ordinary copy (`io::copy` into the new file). Either way the copy then gets the source's permission bits without setuid, setgid and sticky (`mode & 0o777`), so executables stay executable; if that fails the copy is removed. Directories are walked iteratively, with an explicit stack, so depth costs no recursion or open descriptors: regular files as above, symbolic links recreated with the same target, subdirectories created with mode `0700` while they are filled and then given their source mode plus `0700`, so every copy can be deleted by its owner. Other file types fail the copy, and a failed directory copy is removed whole. A directory copy is `Cloned` only if it holds at least one file and every file was cloned.
+
 ## Liveness and the supervisor lock
 
 A stack is crashed exactly when its `supervisor.lock` can be locked.
@@ -295,3 +311,5 @@ fn start(paths: &Paths) -> Result<()> {
 ```
 
 In the real flow, `up` spawns the supervisor with the lock descriptor made inheritable only in the child (`pre_exec` calling `set_inheritable(fd, true)`), and the supervisor calls `SupervisorLock::adopt` before anything else. `tests/processes.rs` (`lock_handoff_to_a_child_process`) does exactly this.
+
+`tests/artifacts.rs` covers numbering, never overwriting, permissions (setuid and setgid dropped), directories (including symbolic links, read-only subdirectories, a 300-level tree, and empty trees never reported as cloned), top-level symbolic links to a file and to a directory, a FIFO inside a directory (the error, and no partial copy left), refusing a tree containing the state root, the lock's exclusion and a stack directory removed while waiting for it, the cleanup rule, the plain-copy fallback (`CloneMode::Never`), and copy-on-write: it probes whether the temporary directory's file system can clone (`clonefile` or `FICLONE`) and expects `CopyMethod::Cloned` exactly when it can, so the clone path is exercised on APFS (macOS CI) and btrfs or XFS, and the fallback on ext4 and tmpfs. On macOS it also asserts that cloning is supported, so CI proves the `clonefile` path ran.

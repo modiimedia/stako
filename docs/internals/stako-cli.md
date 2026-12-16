@@ -21,7 +21,7 @@ A stack command's target is the explicit name, then `$STAKO_STACK`; an id or a n
 
 | Command | What it uses |
 |---|---|
-| `up` | `Manifest::discover`, `profile_services`, `check_name_available` (with `--name`), then `MachineConfig::load` + `PortPlan::for_machine`, `signals::block`, `create_stack` (which leases ports and takes `supervisor.lock`), `record_activity`, a copy of `stako.yaml` into the stack directory, `Manifest::resolve`, `StackFile::write`, `spawn_supervisor` with `current_exe() __supervise <id>` (without inherited `STAKO_STACK*`), then `signals::install`, then `StartupReader::wait_until_ready` for progress and `Client::status` for the result. |
+| `up` | `Manifest::discover`, `profile_services`, `check_name_available` (with `--name`), the builds (below), then `MachineConfig::load` + `PortPlan::for_machine`, `signals::block`, `create_stack` (which leases ports and takes `supervisor.lock`), `record_activity`, a copy of `stako.yaml` into the stack directory, `pin_artifact` for each artifact, `Manifest::resolve`, `StackFile::write`, `spawn_supervisor` with `current_exe() __supervise <id>` (without inherited `STAKO_STACK*`), then `signals::install`, then `StartupReader::wait_until_ready` for progress and `Client::status` for the result. |
 | `run` | The same as `up`, then the command as a child with the stack's environment (see `environment.rs`), then the teardown below. |
 | `ls` | `Registry::load`, then per stack (in parallel threads) `liveness` and `Client::status`, `last_activity`. |
 | `prune` | `liveness` alone (it never asks a live supervisor for its status), `last_activity` with `--idle`, then the teardown below. |
@@ -29,7 +29,8 @@ A stack command's target is the explicit name, then `$STAKO_STACK`; an id or a n
 | `status` | `liveness` and `Client::status`. |
 | `exec`, `env` | `StackFile::read` for `client_env`, checked for valid names and values without NUL; `exec` drops inherited `STAKO_STACK*` (and `COMPOSE_*` in a Compose stack) and replaces itself with `CommandExt::exec`. |
 | `logs` | `log_files` and `log_path` read from disk; with `-f`, `Client::follow_logs`. |
-| `start`, `stop`, `restart` | `Client::start` / `stop` / `restart`. |
+| `start`, `stop` | `Client::start` / `stop`. |
+| `restart` | With `--no-rebuild`, `Client::restart`. Otherwise see [Rebuilding](#rebuilding). |
 | `down` | The teardown below. |
 
 Every stack command calls `record_activity` before it acts (errors ignored). `start`, `stop`, `restart` and `down` first check the owner: a different owner needs `--force`, and the error names the owner and the purpose.
@@ -68,7 +69,20 @@ Until `create_stack`, nothing is installed, so a signal has its default action a
 
 Every process `run` and `exec` start drops inherited `STAKO_STACK`, `STAKO_STACK_ID` and `STAKO_STACK_DIR`, and in a stack that uses Compose every inherited `COMPOSE_*` variable, before the stack's environment is applied (`environment.rs`).
 
-Until builds land (W6), `up` passes each service's source `artifact` path, from `Manifest::builds`, as its pinned artifact.
+### Builds
+
+`launch::prepare`, which `up` and `run` share, runs the builds after the name check and before anything is leased or any signal handling is installed: `build::builds_for` keeps the builds from `Manifest::builds` that have a target among the services that will start, and drops the targets of services that won't (they are named in the build message and get no copy), and `build::run_builds` runs each once in its `cwd` (the source directory), with stdin on `/dev/null`, stdout redirected to stako's stderr and stderr inherited, without inherited `STAKO_STACK*` variables. A build that can't run (a missing program, or a missing source directory, reported as such) or exits non-zero fails the command with exit 1 (125 for `run`), saying which build and services, before any stack exists. `build::artifact_sources` gives each started service's artifact source path; `write_stack` writes the manifest snapshot from `Manifest::source()` (the text that was validated, not the file as it is after the build), then pins them with `build::pin_artifacts`, which refuses an artifact whose canonical path is the manifest's directory or contains it, and resolves with the pinned paths. A failure there goes through the same path as any other failure after `create_stack`: `remove_stack` with the lock still held, which deletes the copies with the directory.
+
+### Rebuilding
+
+`commands::restart`:
+
+1. Checks the owner and records activity. With `--no-rebuild`, it sends a plain `restart` and stops here.
+2. Takes `lock_artifacts` for the rest of the command, then connects and sends `status` with `STATUS_TIMEOUT`, so a crashed stack or one whose supervisor speaks another protocol fails before anything is built. Then it reads `resolved.json`, and fails with a usage error (2) for a service the stack doesn't run.
+3. Loads the manifest snapshot `<stack dir>/stako.yaml` with `Manifest::parse(snapshot, entry.manifest_path)`, so builds run in the source directory and artifact paths resolve there, even though the text is the snapshot's.
+4. Runs the named services' builds. On failure: exit 1 with the build's error and "Nothing was restarted"; the supervisor is never asked.
+5. Pins a new copy for each named service with an artifact, and resolves the snapshot again with the entry's ports and the current artifacts (from `resolved.json`) overlaid with the new ones, for every service in `resolved.json`. The named services' resolved definitions become the `updates` of `Client::restart_with`. If resolving fails, the new copies are deleted.
+6. Only after the supervisor replies that the restart finished, reads `resolved.json` again and calls `remove_old_copies` for each service it pinned, with that service's current artifact, so the current copy and the one before it stay. After a definitive refusal (`Rejected` or `VersionMismatch`) it deletes only its own new copies that `resolved.json` doesn't reference. Without a reply (a broken connection) nothing is deleted; the next restart or `down` cleans up.
 
 ### `logs`
 
@@ -121,6 +135,7 @@ A closed stdout (`stako ls | head`) ends the command quietly with the exit code 
 | `context.rs` | `Ctx` (paths and owner), finding the target stack, the owner check, observing a stack's state. |
 | `owner.rs` | `$STAKO_OWNER` or the OS user (`getpwuid_r`), labels and `purpose`. |
 | `launch.rs` | Creating a stack and starting its supervisor, startup progress and failure output, the start phase shared with the signal thread. |
+| `build.rs` | Choosing and running builds, pinning artifacts, deleting copies. |
 | `teardown.rs` | Removing a stack, live or crashed, and `SupervisorPid`. |
 | `signals.rs` | Blocking signals around the lease, the handlers, and the pipe that carries signals to a thread. |
 | `environment.rs` | The variables removed from `exec`, `run` and the supervisor, and the check on a stack's environment. |
@@ -132,3 +147,5 @@ A closed stdout (`stako ls | head`) ends the command quietly with the exit code 
 ## Tests
 
 `tests/e2e/` runs the real binary (`CARGO_BIN_EXE_stako`) against small manifests of `sh -c`, `sleep` and an HTTP listener. The listener is the test binary itself: the `listener_harness` test serves HTTP on `$STAKO_TEST_LISTEN` and does nothing without it. Each `Fixture` has its own `STAKO_HOME`, and its own port pool through `STAKO_CONFIG`: one of 25 slots of 500 ports from 20000, below Linux's ephemeral range, claimed with a `flock` on a file under `CARGO_TARGET_TMPDIR` and held until the fixture drops. Tests in one run, and several runs of the suite at once, therefore never lease the same block. Each stako the tests start has `SIGINT`, `SIGTERM` and `SIGHUP` reset to their default action, because a shell running the suite in the background starts it with `SIGINT` ignored, and stako keeps ignored signals ignored. The listener lets the client close each connection first, so `TIME_WAIT` lands on the client's ephemeral port and never on a pool port that a later fixture reuses. Every spawned process is killed on drop, and dropping a fixture kills every stack's supervisor, stops its leftover processes and removes its socket directory.
+
+`tests/e2e/builds.rs` covers builds and artifacts with a small `sh` build script that writes an executable script into a `target` directory shared by two checkouts in the fixture's temporary directory, like a shared Cargo target: two stacks from two checkouts keep their own copies through a rebuild and a crash restart, a broken build on `restart` leaves the service running on its old copy, `--no-rebuild` keeps the copy, a shared build runs once with a copy per service, crash restarts never rebuild (the script counts its runs), old copies are removed by the rule and none survive `down`, a failing build or a failed copy during `up` leaves no stack and no lease, `run` builds too, the snapshot is the manifest that was validated even if the build edits `stako.yaml`, a restart whose source directory is gone says so, a restart of one service of a shared build copies only that service's artifact, and four concurrent restarts never delete the copy a running process was started from.

@@ -5,7 +5,7 @@ use std::process::Command;
 
 use stako_manifest::ResolvedStack;
 use stako_state::StackEntry;
-use stako_supervisor::{ClientError, ErrorKind, StackFile};
+use stako_supervisor::{Client, ClientError, ErrorKind, ServiceStatus, StackFile};
 
 use crate::cli::{ExecArgs, ForceArgs, JsonArgs, ServicesArgs};
 use crate::commands::status::services_table;
@@ -86,25 +86,40 @@ impl Action {
     }
 }
 
+pub fn connect(ctx: &Ctx, entry: &StackEntry) -> Result<Client> {
+    match Client::connect(&ctx.paths, &entry.id) {
+        Ok(client) => Ok(client),
+        Err(ClientError::NotRunning { .. }) => {
+            let state = observe(&ctx.paths, entry).state;
+            Err(CliError::failed(format!(
+                "stack {} is {state}, so its services can't be changed; see `stako {} status`",
+                entry.name, entry.name
+            )))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub fn control(ctx: &Ctx, entry: &StackEntry, action: Action, args: ServicesArgs) -> Result<Exit> {
     ctx.check_owner(entry, args.force)?;
     ctx.touch(entry);
-    let mut client = match stako_supervisor::Client::connect(&ctx.paths, &entry.id) {
-        Ok(client) => client,
-        Err(ClientError::NotRunning { .. }) => {
-            let state = observe(&ctx.paths, entry).state;
-            return Err(CliError::failed(format!(
-                "stack {} is {state}, so its services can't be changed; see `stako {} status`",
-                entry.name, entry.name
-            )));
-        }
-        Err(error) => return Err(error.into()),
-    };
+    let mut client = connect(ctx, entry)?;
     let result = match action {
         Action::Start => client.start(&args.services),
         Action::Stop => client.stop(&args.services),
         Action::Restart => client.restart(&args.services),
     };
+    report(ctx, entry, action, &args.services, args.json, result)
+}
+
+pub fn report(
+    ctx: &Ctx,
+    entry: &StackEntry,
+    action: Action,
+    names: &[String],
+    json: bool,
+    result: Result<Vec<ServiceStatus>, ClientError>,
+) -> Result<Exit> {
     let services = match result {
         Ok(services) => services,
         Err(ClientError::Rejected(reply)) if reply.kind == ErrorKind::ServiceFailed => {
@@ -125,7 +140,7 @@ pub fn control(ctx: &Ctx, entry: &StackEntry, action: Action, args: ServicesArgs
         }
         Err(error) => return Err(error.into()),
     };
-    if args.json {
+    if json {
         print_json(&ServicesOutput {
             stack: entry.name.clone(),
             services,
@@ -135,7 +150,7 @@ pub fn control(ctx: &Ctx, entry: &StackEntry, action: Action, args: ServicesArgs
     eprintln!(
         "{} {} in stack {}",
         action.verb(),
-        args.services.join(", "),
+        names.join(", "),
         entry.name
     );
     emit(&services_table(&services))?;

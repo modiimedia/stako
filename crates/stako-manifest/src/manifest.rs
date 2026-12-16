@@ -11,6 +11,7 @@ use crate::validate::{after_targets, declared_ports};
 pub struct Manifest {
     spec: ManifestSpec,
     path: PathBuf,
+    source: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,7 +52,15 @@ impl Manifest {
     pub fn parse(source: &str, path: &Path) -> Result<Manifest, LoadError> {
         let path = load::absolute(path);
         let spec = load::parse(source, &path)?;
-        Ok(Manifest { spec, path })
+        Ok(Manifest {
+            spec,
+            path,
+            source: source.to_owned(),
+        })
+    }
+
+    pub fn source(&self) -> &str {
+        &self.source
     }
 
     pub fn name(&self) -> &str {

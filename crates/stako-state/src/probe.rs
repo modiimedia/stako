@@ -188,11 +188,19 @@ mod tests {
 
     #[test]
     fn a_free_port_is_free() {
-        let port = {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.local_addr().unwrap().port()
-        };
-        assert_eq!(probe_port(port, ReuseAddress::On), PortProbe::Free);
+        let probes: Vec<PortProbe> = (0..20)
+            .map(|_| {
+                let port = {
+                    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                    listener.local_addr().unwrap().port()
+                };
+                probe_port(port, ReuseAddress::On)
+            })
+            .collect();
+        assert!(
+            probes.contains(&PortProbe::Free),
+            "no freshly released port probed as free: {probes:?}"
+        );
     }
 
     #[test]

@@ -1,3 +1,4 @@
+mod builds;
 mod commands;
 mod lifecycle;
 mod logs;

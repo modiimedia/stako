@@ -6,13 +6,7 @@ It needs only Rust and Docker: health checks and migrations run their Postgres t
 
 ## The programs
 
-Build both from anywhere in the repository:
-
-```bash
-cargo build -p shopfront
-```
-
-They land in the workspace's `target/debug/`, which is where `stako.yaml` points its `artifact` paths.
+`stako up` in this directory builds both through the manifest's `build` commands, then pins a copy of each into the stack. They land in the workspace's `target/debug/`, which is where `stako.yaml` points its `artifact` paths. `stako <stack> restart api` rebuilds the API and restarts the stack on the new copy; other stacks keep theirs.
 
 - **`shopfront-api`** listens on `127.0.0.1:$PORT`. `GET /healthz` returns 200 once Postgres is reachable. `POST /items` with a JSON body such as `{"name": "apple"}` inserts a row, and `GET /items` lists the rows as JSON.
 - **`shopfront-worker`** connects to Postgres and pings Redis, prints `worker ready`, then waits until it gets `SIGTERM` or `SIGINT`.

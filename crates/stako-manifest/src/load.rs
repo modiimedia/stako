@@ -62,7 +62,7 @@ pub(crate) fn parse(source: &str, file: &Path) -> Result<ManifestSpec, LoadError
     let mut problems = unknown_fields(&root);
     let spec = match ManifestSpec::decode(&mut YamlDecoder::new(&root)) {
         Ok(spec) => {
-            problems.extend(validate(&spec));
+            problems.extend(validate(&spec, file.parent().unwrap_or(Path::new("/"))));
             Some(spec)
         }
         Err(error) => {

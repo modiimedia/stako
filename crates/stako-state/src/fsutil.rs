@@ -74,7 +74,7 @@ fn sync_dir(dir: &Path) -> Result<()> {
     }
 }
 
-pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+pub fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     let dir = parent_dir(path);
     let file_name = path
         .file_name()

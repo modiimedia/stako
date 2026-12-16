@@ -1,3 +1,4 @@
+mod build;
 pub mod cli;
 mod commands;
 mod context;
@@ -163,9 +164,7 @@ fn dispatch(stack: Option<String>, command: Command) -> Result<Exit> {
                 Command::Exec(args) => commands::stack::exec(&ctx, &entry, args),
                 Command::Env(args) => commands::stack::env(&ctx, &entry, args),
                 Command::Logs(args) => commands::logs::logs(&ctx, &entry, args),
-                Command::Restart(args) => {
-                    commands::stack::control(&ctx, &entry, Action::Restart, args)
-                }
+                Command::Restart(args) => commands::restart::restart(&ctx, &entry, args),
                 Command::Stop(args) => commands::stack::control(&ctx, &entry, Action::Stop, args),
                 Command::Start(args) => commands::stack::control(&ctx, &entry, Action::Start, args),
                 Command::Down(args) => commands::stack::down(&ctx, &entry, args),

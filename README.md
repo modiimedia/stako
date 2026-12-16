@@ -26,6 +26,7 @@ stako gives every stack its own identity, and derives everything the stack uses 
 - **Everything reads from env.** Services, Compose files and tests get their addresses from environment variables that stako sets per stack.
 - **stako runs the stack.** Each stack has its own supervisor for host processes and containers, with dependency ordering and health checks.
 - **Native host processes.** Build with your usual tools and run the binary. No images or cluster needed, the same on macOS and Linux.
+- **Pinned binaries.** Each stack runs its own copy of what it built, so a rebuild for one stack never swaps the binary under another. `restart` rebuilds and re-pins; `restart --no-rebuild` restarts the same copy.
 - **Stacks have owners.** Every stack records who started it and why, so agents can find their own stacks and leave others alone.
 
 ## A taste
@@ -87,8 +88,8 @@ stako fix-checkout exec -- cargo test -p api
 stako fix-checkout exec -- cargo bench
 
 # manage services within a stack
-stako fix-checkout restart api                # rebuilds first, then restarts
-stako fix-checkout restart api --no-rebuild   # same binary, fresh process
+stako fix-checkout restart api                # rebuilds first, then restarts; a failed build changes nothing
+stako fix-checkout restart api --no-rebuild   # same pinned binary, fresh process
 stako fix-checkout logs api --since 5m
 
 # start a fresh stack, run a command, tear it down, even on failure

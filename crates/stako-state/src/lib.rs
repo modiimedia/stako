@@ -1,4 +1,5 @@
 mod activity;
+mod artifacts;
 mod config;
 mod error;
 mod fsutil;
@@ -15,9 +16,14 @@ mod test_support;
 mod versioned;
 
 pub use activity::{last_activity, record_activity, record_activity_at};
+pub use artifacts::{
+    ArtifactCopy, ArtifactsLock, CloneMode, CopyMethod, PinnedArtifact, artifact_copies,
+    copy_artifact, lock_artifacts, pin_artifact, pin_artifact_with, remove_artifact_copy,
+    remove_old_copies,
+};
 pub use config::{BLOCK_SIZE, DEFAULT_POOL, MachineConfig, PortRange, PortsConfig};
 pub use error::{DefaultPortsTaken, Error, NoFreeBlock, PortHolder, Result, TakenPort};
-pub use fsutil::{check_private_dir, ensure_private_dir};
+pub use fsutil::{check_private_dir, ensure_private_dir, write_atomic};
 pub use holder::{find_port_holder, holder_tool_available};
 pub use names::{
     MAX_NAME_LEN, RESERVED_NAMES, STACK_ID_LEN, default_name_prefix, generate_name,

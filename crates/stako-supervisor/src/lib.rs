@@ -11,6 +11,7 @@ mod stack_file;
 mod startup;
 mod supervise;
 mod supervisor;
+mod updates;
 
 pub use cleanup::{KILL_WAIT, LeftoverCleanup, stop_leftover_processes};
 pub use client::{Client, ClientError, LogFollower};

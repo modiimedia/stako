@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
@@ -12,6 +12,7 @@ use stako_supervisor::{
     StackFile, StartupError, StartupEvent, SupervisorProcess, spawn_supervisor,
 };
 
+use crate::build;
 use crate::cli::{SUPERVISE_COMMAND, StartArgs};
 use crate::context::Ctx;
 use crate::environment::without_outside_stack;
@@ -23,6 +24,7 @@ use crate::signals::{self, Blocked};
 use crate::teardown::{self, SupervisorPid};
 
 pub const FAILURE_LOG_LINES: usize = 30;
+pub const ARTIFACTS_DIR: &str = "artifacts";
 
 #[derive(Debug, Clone, Default)]
 pub struct LaunchOptions {
@@ -43,6 +45,7 @@ pub struct Prepared {
     pub manifest: Manifest,
     pub selected: BTreeSet<String>,
     pub labels: BTreeMap<String, String>,
+    pub artifacts: BTreeMap<String, PathBuf>,
 }
 
 pub fn prepare(paths: &Paths, options: &LaunchOptions) -> Result<Prepared> {
@@ -53,19 +56,29 @@ pub fn prepare(paths: &Paths, options: &LaunchOptions) -> Result<Prepared> {
     if let Some(name) = &options.name {
         check_name_available(paths, name)?;
     }
+    let builds = build::builds_for(&manifest, &selected);
+    build::run_builds(&builds)?;
+    let artifacts = build::artifact_sources(&builds);
     Ok(Prepared {
         manifest,
         selected,
         labels,
+        artifacts,
     })
 }
 
-pub fn source_artifacts(manifest: &Manifest) -> BTreeMap<String, PathBuf> {
+pub fn example_artifacts(manifest: &Manifest, stack_dir: &Path) -> BTreeMap<String, PathBuf> {
     manifest
         .builds()
         .into_iter()
         .flat_map(|build| build.targets)
-        .filter_map(|target| Some((target.service, target.artifact?)))
+        .filter(|target| target.artifact.is_some())
+        .map(|target| {
+            let path = stack_dir
+                .join(ARTIFACTS_DIR)
+                .join(format!("{}.1", target.service));
+            (target.service, path)
+        })
         .collect()
 }
 
@@ -82,6 +95,7 @@ pub fn launch(ctx: &Ctx, options: &LaunchOptions, prepared: Prepared) -> Result<
         manifest,
         selected,
         labels,
+        artifacts,
     } = prepared;
     let config = MachineConfig::load()?;
     let plan = PortPlan::for_machine(&config);
@@ -104,7 +118,7 @@ pub fn launch(ctx: &Ctx, options: &LaunchOptions, prepared: Prepared) -> Result<
         },
     )?;
     let entry = created.entry.clone();
-    match start_supervisor(ctx, &manifest, &selected, created, &blocked) {
+    match start_supervisor(ctx, &manifest, &selected, &artifacts, created, &blocked) {
         Ok((stack, process)) => Ok(Launched {
             entry,
             stack,
@@ -124,11 +138,12 @@ fn start_supervisor(
     ctx: &Ctx,
     manifest: &Manifest,
     selected: &BTreeSet<String>,
+    artifacts: &BTreeMap<String, PathBuf>,
     created: CreatedStack,
     blocked: &Blocked,
 ) -> Result<(ResolvedStack, SupervisorProcess), (CliError, stako_state::SupervisorLock)> {
     let CreatedStack { entry, lock } = created;
-    let prepared = write_stack(&ctx.paths, &entry, manifest, selected);
+    let prepared = write_stack(&ctx.paths, &entry, manifest, selected, artifacts);
     let stack = match prepared {
         Ok(stack) => stack,
         Err(error) => return Err((error, lock)),
@@ -157,10 +172,12 @@ fn write_stack(
     entry: &StackEntry,
     manifest: &Manifest,
     selected: &BTreeSet<String>,
+    artifacts: &BTreeMap<String, PathBuf>,
 ) -> Result<ResolvedStack> {
     let _ = stako_state::record_activity(paths, &entry.id);
     let dir = paths.stack_dir(&entry.id)?;
-    std::fs::copy(manifest.path(), dir.join(MANIFEST_FILE))?;
+    std::fs::write(dir.join(MANIFEST_FILE), manifest.source())?;
+    let pinned = build::pin_artifacts(paths, &entry.id, manifest.dir(), artifacts)?;
     let facts = StackFacts {
         name: entry.name.clone(),
         id: entry.id.clone(),
@@ -172,7 +189,7 @@ fn write_stack(
             .map(|port| (PortKey::new(&port.service, &port.name), port.port))
             .collect(),
         platform: Platform::current(),
-        artifacts: source_artifacts(manifest),
+        artifacts: pinned,
     };
     let stack = manifest.resolve(&facts, selected)?;
     StackFile::new(

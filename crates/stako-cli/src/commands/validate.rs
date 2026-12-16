@@ -7,7 +7,7 @@ use crate::cli::ValidateArgs;
 use crate::context::Ctx;
 use crate::error::{CliError, Exit, Result};
 use crate::format::{Table, shell_quote};
-use crate::launch::{port_requests, source_artifacts};
+use crate::launch::{example_artifacts, port_requests};
 use crate::output::{ExampleStack, ValidateOutput, emit, print_json};
 
 const EXAMPLE_ID: &str = "example0";
@@ -61,17 +61,18 @@ pub fn validate(ctx: &Ctx, args: ValidateArgs) -> Result<Exit> {
         .collect();
     let selected = manifest.profile_services(args.profile.as_deref())?;
     let name = format!("{}-xxxx", default_name_prefix(manifest.name()));
+    let example_dir = ctx.paths.stacks_dir().join(EXAMPLE_ID);
     let facts = StackFacts {
         name: name.clone(),
         id: EXAMPLE_ID.to_owned(),
-        dir: ctx.paths.stacks_dir().join(EXAMPLE_ID),
+        artifacts: example_artifacts(&manifest, &example_dir),
+        dir: example_dir,
         manifest_dir: manifest.dir().to_path_buf(),
         ports: ports
             .iter()
             .map(|port| (PortKey::new(&port.service, &port.name), port.port))
             .collect(),
         platform: Platform::current(),
-        artifacts: source_artifacts(&manifest),
     };
     let stack = manifest.resolve(&facts, &selected)?;
     let profiles: Vec<String> = manifest.profile_names().map(str::to_owned).collect();

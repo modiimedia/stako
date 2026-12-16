@@ -24,6 +24,7 @@ use crate::protocol::{
     ErrorKind, HealthState, LastExit, LogLine, ServiceState, ServiceStatus, StackStatus,
 };
 use crate::stack_file::StackFile;
+use crate::updates;
 
 pub const MIN_BACKOFF: Duration = Duration::from_secs(1);
 pub const MAX_BACKOFF: Duration = Duration::from_secs(30);
@@ -87,7 +88,7 @@ type DriverGroup = (Arc<dyn ServiceDriver>, Vec<Arc<Slot>>);
 
 pub(crate) struct Slot {
     name: String,
-    spec: ResolvedService,
+    spec: Mutex<Arc<ResolvedService>>,
     driver: Arc<dyn ServiceDriver>,
     runtime: Mutex<Runtime>,
     stop: Mutex<Option<Arc<watch::Sender<bool>>>>,
@@ -96,8 +97,12 @@ pub(crate) struct Slot {
 }
 
 impl Slot {
+    fn spec(&self) -> Arc<ResolvedService> {
+        self.spec.lock().unwrap().clone()
+    }
+
     fn initial_health(&self) -> HealthState {
-        if self.spec.health.is_some() {
+        if self.spec().health.is_some() {
             HealthState::Pending
         } else {
             HealthState::None
@@ -119,6 +124,8 @@ pub(crate) struct Shared {
     prepare_lock: tokio::sync::Mutex<()>,
     started_at: String,
     env_remove: Vec<String>,
+    paths: Paths,
+    file: Mutex<StackFile>,
 }
 
 fn condition_name(condition: Condition) -> &'static str {
@@ -130,7 +137,7 @@ fn condition_name(condition: Condition) -> &'static str {
 }
 
 fn is_ready(slot: &Slot, runtime: &Runtime) -> bool {
-    match slot.spec.kind {
+    match slot.spec().kind {
         Kind::Task => runtime.completed,
         Kind::Service => runtime.ready,
     }
@@ -205,7 +212,7 @@ impl Shared {
                 name.clone(),
                 Arc::new(Slot {
                     name: name.clone(),
-                    spec: spec.clone(),
+                    spec: Mutex::new(Arc::new(spec.clone())),
                     driver: drivers.for_service(spec),
                     runtime: Mutex::new(Runtime {
                         state: ServiceState::Stopped,
@@ -245,6 +252,8 @@ impl Shared {
             prepare_lock: tokio::sync::Mutex::new(()),
             started_at: since,
             env_remove: drivers.env_remove().to_vec(),
+            paths: paths.clone(),
+            file: Mutex::new(file.clone()),
         }))
     }
 
@@ -309,15 +318,15 @@ impl Shared {
         let runtime = slot.runtime.lock().unwrap().clone();
         Some(ServiceStatus {
             name: slot.name.clone(),
-            kind: slot.spec.kind,
+            kind: slot.spec().kind,
             driver: slot.driver.name().to_owned(),
             state: runtime.state,
             health: runtime.health,
             pid: runtime.pid,
             restarts: runtime.restarts,
             last_exit: runtime.last_exit,
-            ports: slot.spec.ports.clone(),
-            url: slot.spec.url.clone(),
+            ports: slot.spec().ports.clone(),
+            url: slot.spec().url.clone(),
             message: runtime.message,
             since: runtime.since,
         })
@@ -409,7 +418,7 @@ impl Shared {
                 continue;
             }
             chosen.insert(name.clone());
-            for dependency in slot.spec.after.keys() {
+            for dependency in slot.spec().after.keys() {
                 queue.push((dependency.clone(), false));
             }
         }
@@ -423,13 +432,27 @@ impl Shared {
         if let Some(failure) = self.refuse(names) {
             return Err(failure);
         }
+        let waited = self.launch_services(names, &BTreeSet::new()).await;
+        self.await_ready(&waited).await?;
+        Ok(self.statuses(waited))
+    }
+
+    async fn launch_services(
+        self: &Arc<Self>,
+        names: &[String],
+        held: &BTreeSet<String>,
+    ) -> BTreeSet<String> {
         let chosen = self.closure(names);
 
         let mut groups: BTreeMap<&'static str, DriverGroup> = BTreeMap::new();
         let mut gates: BTreeMap<&'static str, watch::Sender<Gate>> = BTreeMap::new();
         for name in &chosen {
             let slot = &self.slots[name];
-            let _lifecycle = slot.lifecycle.lock().await;
+            let _lifecycle = if held.contains(name) {
+                None
+            } else {
+                Some(slot.lifecycle.lock().await)
+            };
             if self.is_shutting_down() {
                 break;
             }
@@ -488,8 +511,7 @@ impl Shared {
 
         let mut waited: BTreeSet<String> = names.iter().cloned().collect();
         waited.extend(chosen);
-        self.await_ready(&waited).await?;
-        Ok(self.statuses(waited))
+        waited
     }
 
     fn scrubbed(&self, mut command: LaunchCommand) -> LaunchCommand {
@@ -507,9 +529,11 @@ impl Shared {
         driver: &dyn ServiceDriver,
         slots: &[Arc<Slot>],
     ) -> Result<(), String> {
+        let specs: Vec<Arc<ResolvedService>> = slots.iter().map(|slot| slot.spec()).collect();
         let services: Vec<(&str, &ResolvedService)> = slots
             .iter()
-            .map(|slot| (slot.name.as_str(), &slot.spec))
+            .zip(&specs)
+            .map(|(slot, spec)| (slot.name.as_str(), spec.as_ref()))
             .collect();
         let commands = driver.prepare(&services).map_err(|error| error.0)?;
         for command in commands {
@@ -607,7 +631,7 @@ impl Shared {
         let mut queue = vec![name.to_owned()];
         while let Some(current) = queue.pop() {
             for (other, slot) in &self.slots {
-                if slot.spec.after.contains_key(&current) && found.insert(other.clone()) {
+                if slot.spec().after.contains_key(&current) && found.insert(other.clone()) {
                     queue.push(other.clone());
                 }
             }
@@ -616,6 +640,14 @@ impl Shared {
     }
 
     pub(crate) async fn stop(self: &Arc<Self>, names: &[String]) -> Vec<ServiceStatus> {
+        self.stop_holding(names, &BTreeSet::new()).await
+    }
+
+    async fn stop_holding(
+        self: &Arc<Self>,
+        names: &[String],
+        held: &BTreeSet<String>,
+    ) -> Vec<ServiceStatus> {
         let set: BTreeSet<String> = names
             .iter()
             .filter(|name| self.slots.contains_key(*name))
@@ -626,9 +658,14 @@ impl Shared {
             let dependents = self.dependents_within(name, &set);
             let shared = self.clone();
             let name = name.clone();
+            let locked_by_caller = held.contains(&name);
             tasks.push(tokio::spawn(async move {
                 shared.wait_stopped(&dependents).await;
-                shared.stop_slot(&name).await;
+                if locked_by_caller {
+                    shared.stop_slot_locked(&name).await;
+                } else {
+                    shared.stop_slot(&name).await;
+                }
             }));
         }
         for task in tasks {
@@ -659,8 +696,12 @@ impl Shared {
     }
 
     async fn stop_slot(&self, name: &str) {
+        let _lifecycle = self.slots[name].lifecycle.lock().await;
+        self.stop_slot_locked(name).await;
+    }
+
+    async fn stop_slot_locked(&self, name: &str) {
         let slot = &self.slots[name];
-        let _lifecycle = slot.lifecycle.lock().await;
         let stop = slot.stop.lock().unwrap().clone();
         if let Some(stop) = stop {
             stop.send_replace(true);
@@ -682,12 +723,87 @@ impl Shared {
     pub(crate) async fn restart(
         self: &Arc<Self>,
         names: &[String],
+        updates: BTreeMap<String, ResolvedService>,
     ) -> Result<Vec<ServiceStatus>, StartFailure> {
         if let Some(failure) = self.refuse(names) {
             return Err(failure);
         }
-        self.stop(names).await;
-        self.start(names).await
+        if updates.is_empty() {
+            self.stop(names).await;
+            return self.start(names).await;
+        }
+        self.check_updates(names, &updates)?;
+        let held: BTreeSet<String> = updates.keys().cloned().collect();
+        let mut guards = Vec::new();
+        for name in &held {
+            guards.push(self.slots[name].lifecycle.lock().await);
+        }
+        if self.is_shutting_down() {
+            return Err(shutting_down());
+        }
+        self.stop_holding(names, &held).await;
+        let saved = self.save_updates(&updates);
+        if saved.is_ok() {
+            for (name, update) in updates {
+                let slot = &self.slots[&name];
+                if let Some(artifact) = &update.artifact {
+                    self.note(slot, &format!("now runs {artifact}"));
+                }
+                *slot.spec.lock().unwrap() = Arc::new(update);
+            }
+            self.diagnostics.log(&format!(
+                "updated {} for restart",
+                held.iter().cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        let waited = self.launch_services(names, &held).await;
+        drop(guards);
+        let ready = self.await_ready(&waited).await;
+        saved?;
+        ready?;
+        Ok(self.statuses(waited))
+    }
+
+    fn save_updates(
+        &self,
+        updates: &BTreeMap<String, ResolvedService>,
+    ) -> Result<(), StartFailure> {
+        let mut file = self.file.lock().unwrap();
+        let mut next = file.clone();
+        for (name, update) in updates {
+            next.stack.services.insert(name.clone(), update.clone());
+        }
+        next.write(&self.paths).map_err(|error| StartFailure {
+            kind: ErrorKind::ServiceFailed,
+            service: None,
+            message: format!(
+                "saving the updated services failed, so they were restarted with their previous definitions: {error}"
+            ),
+        })?;
+        *file = next;
+        Ok(())
+    }
+
+    fn check_updates(
+        &self,
+        names: &[String],
+        updates: &BTreeMap<String, ResolvedService>,
+    ) -> Result<(), StartFailure> {
+        let unknown: Vec<String> = updates.keys().cloned().collect();
+        if let Some(failure) = self.unknown_service(&unknown) {
+            return Err(failure);
+        }
+        for (name, update) in updates {
+            let current = self.slots[name].spec();
+            if let Err(message) = updates::check(names, name, &current, update) {
+                return Err(StartFailure {
+                    kind: ErrorKind::BadRequest,
+                    service: Some(name.clone()),
+                    message,
+                });
+            }
+        }
+        Ok(())
     }
 
     pub(crate) async fn shutdown(self: &Arc<Self>) {
@@ -777,7 +893,8 @@ impl Shared {
                 return Waited::Stop;
             }
             let mut pending = false;
-            for (dependency, condition) in &slot.spec.after {
+            let spec = slot.spec();
+            for (dependency, condition) in &spec.after {
                 let Some(other) = self.slots.get(dependency) else {
                     return Waited::Blocked(format!(
                         "waits for `{dependency}`, which this stack does not run"
@@ -835,12 +952,9 @@ impl Shared {
                 return (ServiceState::Blocked, Some(reason));
             }
         }
-        let is_task = slot.spec.kind == Kind::Task;
-        let health = if is_task {
-            None
-        } else {
-            slot.spec.health.clone()
-        };
+        let spec = slot.spec();
+        let is_task = spec.kind == Kind::Task;
+        let health = if is_task { None } else { spec.health.clone() };
         let session_deadline = health
             .as_ref()
             .map(|health| Instant::now() + health.timeout());
@@ -855,23 +969,25 @@ impl Shared {
                 _ => session_deadline,
             };
             let ran_at = Instant::now();
-            let (end, status_text) =
-                match self.run_once(slot, health.as_ref(), deadline, stop).await {
-                    RunEnd::Stopped => return (ServiceState::Stopped, None),
-                    RunEnd::Failed(reason) => return (ServiceState::Failed, Some(reason)),
-                    RunEnd::Exited(status) => {
-                        let text = match &status {
-                            Ok(status) => process::describe_exit(*status),
-                            Err(error) => format!("could not be waited for: {error}"),
-                        };
-                        (status, text)
-                    }
-                };
+            let (end, status_text) = match self
+                .run_once(slot, &spec, health.as_ref(), deadline, stop)
+                .await
+            {
+                RunEnd::Stopped => return (ServiceState::Stopped, None),
+                RunEnd::Failed(reason) => return (ServiceState::Failed, Some(reason)),
+                RunEnd::Exited(status) => {
+                    let text = match &status {
+                        Ok(status) => process::describe_exit(*status),
+                        Err(error) => format!("could not be waited for: {error}"),
+                    };
+                    (status, text)
+                }
+            };
             if *stop.borrow() {
                 return (ServiceState::Stopped, None);
             }
             let success = end.as_ref().is_ok_and(ExitStatus::success);
-            let again = match slot.spec.restart {
+            let again = match spec.restart {
                 Restart::Always => !(is_task && success),
                 Restart::OnFailure => !success,
                 Restart::Never => false,
@@ -942,11 +1058,12 @@ impl Shared {
     async fn run_once(
         self: &Arc<Self>,
         slot: &Arc<Slot>,
+        spec: &ResolvedService,
         health: Option<&Health>,
         deadline: Option<Instant>,
         stop: &mut watch::Receiver<bool>,
     ) -> RunEnd {
-        let launch = match slot.driver.launch(&slot.name, &slot.spec) {
+        let launch = match slot.driver.launch(&slot.name, spec) {
             Ok(launch) => self.scrubbed(launch),
             Err(error) => {
                 self.note(slot, &format!("could not start: {}", error.0));
@@ -1000,7 +1117,7 @@ impl Shared {
                 .map(|err| self.spawn_reader(slot, err, matcher.clone())),
         ];
         let checking = health.is_some();
-        let is_task = slot.spec.kind == Kind::Task;
+        let is_task = spec.kind == Kind::Task;
         self.note(
             slot,
             &format!("started process {pid}: {}", launch.argv.join(" ")),
@@ -1046,7 +1163,7 @@ impl Shared {
                         runtime.state = ServiceState::Stopping;
                         runtime.ready = false;
                     });
-                    self.stop_process(slot, &mut child, pgid).await;
+                    self.stop_process(slot, spec, &mut child, pgid).await;
                     break RunEnd::Stopped;
                 }
                 result = &mut check, if checking => {
@@ -1063,7 +1180,7 @@ impl Shared {
                         }
                         Err(reason) => {
                             let outcome = self.health_failed(slot, reason);
-                            self.stop_process(slot, &mut child, pgid).await;
+                            self.stop_process(slot, spec, &mut child, pgid).await;
                             break RunEnd::Failed(outcome.1.unwrap_or_default());
                         }
                     }
@@ -1107,9 +1224,15 @@ impl Shared {
         end
     }
 
-    async fn stop_process(&self, slot: &Slot, child: &mut Child, pgid: i32) {
-        let grace = slot.spec.stop.timeout();
-        match slot.driver.stop(&slot.name, &slot.spec) {
+    async fn stop_process(
+        &self,
+        slot: &Slot,
+        spec: &ResolvedService,
+        child: &mut Child,
+        pgid: i32,
+    ) {
+        let grace = spec.stop.timeout();
+        match slot.driver.stop(&slot.name, spec) {
             StopAction::Signal(signal) => {
                 self.note(slot, &format!("stopping with {}", signal.name()));
                 if let Err(error) = process::signal_group(pgid, process::signal_number(signal)) {
