@@ -9,7 +9,7 @@ stako runs many isolated copies of a dev stack on one machine, each with its own
 
 | Path | What it holds |
 |---|---|
-| `crates/stako-manifest` | Manifest types, YAML loading, validation, templates, JSON Schema |
+| `crates/stako-manifest` | Manifest types, YAML loading, validation, templates |
 | `crates/stako-state` | State paths, the registry and its locks, port allocation, stack directories |
 | `crates/stako-supervisor` | The driver trait, run and Compose drivers, health checks, ordering, logs, socket API |
 | `crates/stako-cli` | The `stako` binary: argument parsing, commands, output |
@@ -34,7 +34,7 @@ Source files contain no comments. Put the reason behind code in a name, a type, 
 Allowed:
 
 - a shebang on the first line;
-- Rust doc comments on types that derive clap's `Parser`, `Args`, `Subcommand` or `ValueEnum`, or `arri::Arri`, and on their fields and variants, because they become `--help` text and schema descriptions;
+- Rust doc comments on types that derive clap's `Parser`, `Args`, `Subcommand` or `ValueEnum`, or `arri::Arri`, and on their fields and variants, because they become `--help` text and type descriptions;
 - one comment directly after a comment containing `stako-allow-comment`, for a choice a person made on purpose.
 
 Never add the `stako-allow-comment` marker to keep comments you wrote.

@@ -228,7 +228,6 @@ Agents often guess the other order (`stako logs my-stack`). When the first word 
 | `stako ls [--mine] [--here] [-l k=v]… [--json]` | List every stack on the machine: name, manifest, owner, state, age, last activity and purpose. `--here` limits it to the current manifest. |
 | `stako prune [--idle DURATION] [--all-owners] [--dry-run] [--json]` | Remove your crashed stacks, and with `--idle`, your idle ones. |
 | `stako validate [--json]` | Check the manifest, and print the services, ports and environment an example stack would get. |
-| `stako schema` | Print the manifest's JSON Schema, for editor support. |
 
 ### Stack commands
 
@@ -258,7 +257,6 @@ Serialization uses **arri** (`#[derive(Arri)]`) instead of serde and schemars:
 - JSON (`registry.json`, `processes.json`, the resolved stack, the supervisor's socket protocol, every `--json` output) is arri's JSON format. Types reading stako's own files are `#[arri(strict)]`.
 - `stako.yaml` is parsed with saphyr into a YAML tree that keeps line numbers, and decoded through an arri `Decoder` over that tree, so a decode error's field path maps back to a line. Shorthand forms (`port`/`ports`, `after` as list or map, `http` as path or object, commands as string or list) are hand-written `Decode` impls. Unknown keys are collected by a separate pass, so every one is reported at once.
 - `config.toml` is parsed with a TOML library and decoded from the resulting `arri::Value`.
-- `stako schema` prints JSON Schema for editors, produced by converting the manifest's arri type definition and then adding the shorthand alternatives that type definitions can't express. The conversion is a Rust port of arri's TypeScript `schemaToJsonSchema` (behind `arri export json-schema`), with the same mapping (`$defs` and `$ref`, `additionalProperties: false` for strict objects, `oneOf` with `const` tags for the `union` form in all three taggings and for the deprecated `discriminator` form, nullable handling, metadata). One deliberate difference: the TypeScript version sets `$id` to the type name on each union, which makes `$ref`s inside that union resolve against the wrong base under Draft 2020-12, so the port leaves it out. A test compares its output with a fixture produced once by `arri export json-schema`, apart from that `$id`, and checks that every `$ref` resolves. The port is generic and is meant to move into the arri crate later.
 - Types arri doesn't implement (`PathBuf`, `Duration`) are stored as strings or newtypes with their own impls.
 
 Expected crates: `clap`, `arri`, `saphyr`, a TOML parser, `tokio`, `nix`, `fs4` (file locks), a small HTTP client for health checks, `regex`, `tracing`.
@@ -269,7 +267,7 @@ A Cargo workspace, split so that separate agents can work in parallel without to
 
 ```
 crates/
-  stako-manifest/     types, YAML loading, validation, templates, JSON Schema
+  stako-manifest/     types, YAML loading, validation, templates
   stako-state/        state paths, registry and locks, port allocation, stack directories
   stako-supervisor/   driver trait, run driver, health checks, ordering, logs, socket API
     src/drivers/compose.rs   the Compose driver
@@ -288,7 +286,7 @@ Source files contain no comments. The reason behind code goes in a name, a type,
 It checks Rust, TOML, YAML and shell files, and skips Markdown and SQL. Allowed:
 
 - shebangs;
-- Rust doc comments that become user-facing text: on types deriving clap's `Parser`, `Args`, `Subcommand` or `ValueEnum`, or `arri::Arri`, and on their fields and variants. These are the CLI's `--help` and the descriptions in stako's schemas;
+- Rust doc comments that become user-facing text: on types deriving clap's `Parser`, `Args`, `Subcommand` or `ValueEnum`, or `arri::Arri`, and on their fields and variants. These are the CLI's `--help` and the descriptions in arri type definitions;
 - one comment directly after a `stako-allow-comment` marker, for a person's deliberate choice. Agents don't add the marker to keep their own comments.
 
 Text that only looks like a comment, such as `#` or `//` inside a string or a heredoc, isn't one.
@@ -309,7 +307,7 @@ Each workstream is sized for one agent and ends in a pull request to `master`. T
 | # | Workstream | Depends on | Done when |
 |---|---|---|---|
 | W0 | **Scaffolding.** The workspace and its four crates, CI on Linux and macOS (fmt, clippy, tests), `AGENTS.md` and `CONTRIBUTING.md`, the [comment checker](#no-source-comments), and `examples/shopfront` made runnable: tiny Rust `api` and `worker` programs plus SQL migrations, so the example needs only Rust and Docker. | — | CI passes on both platforms, including the comment check. The checker has tests for every allowed case and for comment-like text in strings. The example's programs build. |
-| W1 | **Manifest.** Types for everything in [manifest.md](manifest.md), YAML loading with unknown fields rejected (platform blocks included), every validation rule, `{{ }}` templates resolved for a given set of ports and stack facts, profiles, platform merging, and the JSON Schema. | W0 | Every validation rule has a test. `examples/shopfront` loads, validates against the generated JSON Schema, and resolves both in full and with `--profile test`. Errors name the file, field and reason. |
+| W1 | **Manifest.** Types for everything in [manifest.md](manifest.md), YAML loading with unknown fields rejected (platform blocks included), every validation rule, `{{ }}` templates resolved for a given set of ports and stack facts, profiles and platform merging. | W0 | Every validation rule has a test. `examples/shopfront` loads, validates, and resolves both in full and with `--profile test`. Errors name the file, field and reason. |
 | W2 | **State and ports.** State paths and socket directories (with the safety checks), the registry entry format, `registry.lock`, port leasing with the machine-wide overlap and busy-port checks, the ephemeral range and exclusions, the machine config file, `--default-ports` claims with holder names and OS hints, stack directories, `supervisor.lock`, `processes.json` and liveness. | W0 | Many processes leasing at once never overlap. Tests cover default-port conflicts between two manifests, skipping busy and excluded blocks, a pool overlapping the ephemeral range, naming the process holding a port, and a killed lock holder being seen as crashed. |
 | W3 | **Supervisor.** The driver trait and run driver, process groups and process records, `after` ordering and failure, tasks, all four health checks with attempt limits, restart policies with backoff, logs with timestamps and rotation, the socket API with version checks, the startup pipe, orderly shutdown. | W1, W2 | Integration tests on both platforms cover start order, tasks, a failing dependency stopping `up`, each health check, crash restarts, log rotation, a version mismatch, and cleaning up after the supervisor is killed with `SIGKILL`. |
 | W4 | **Compose driver.** `create` before start, attached runs with the flags above, `stop -t`, `down -v` by project, environment for every Compose command, cleanup after a crash or a deleted source directory. Works through the driver trait, with no CLI changes. | W3 | Two stacks from `examples/shopfront` run Postgres side by side, and a row written in one isn't visible in the other. A stack whose supervisor was killed, and whose source directory was deleted, is fully removed by `prune`. |
@@ -362,13 +360,15 @@ Candidates, ordered by how much they'll matter once v0.1 is in use. We'll reorde
 8. Memory reporting per stack.
 9. Imports and exports between manifests.
 10. A Kubernetes driver.
+11. JSON Schema for editors, printed by `stako schema`. Plan: convert the manifest's arri type definition, then add the shorthand alternatives that type definitions can't express. The conversion would port arri's TypeScript `schemaToJsonSchema` (behind `arri export json-schema`) with the same mapping: `$defs` and `$ref`, `additionalProperties: false` for strict objects, `oneOf` with `const` tags for the `union` form in all three taggings and for the deprecated `discriminator` form, nullable handling, metadata. It would leave out the `$id` the TypeScript version sets on each union, because under Draft 2020-12 that makes `$ref`s inside the union resolve against the wrong base. A test would compare its output with `arri export json-schema` and check that every `$ref` resolves. The port is generic and could move into the arri crate.
 
 ## Decision log
 
 | Date | Decision | Why |
 |---|---|---|
 | 2026-12-16 | Rust | Contributors already know it; single binary for both platforms. |
-| 2026-12-16 | arri instead of serde and schemars | The project is also a first user of arri. Editors still get JSON Schema, converted from arri type definitions. |
+| 2026-12-16 | arri instead of serde and schemars | The project is also a first user of arri. |
+| 2026-12-16 | JSON Schema and `stako schema` wait until after v0.1 | Error messages from `stako validate` are what agents use; editor support can follow. |
 | 2026-12-16 | stako runs its own supervisor instead of wrapping another process manager | Knowing exactly which processes belong to a stack is what makes status, cleanup and pinning reliable. |
 | 2026-12-16 | Stacks get different ports on the host, not separate network namespaces | Network namespaces don't exist on macOS, and both platforms must behave the same. |
 | 2026-12-16 | Ports are leased from a machine-wide pool, not derived from a hash | Hashing collides; leasing never does. |
