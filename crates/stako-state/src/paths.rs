@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 use crate::fsutil;
+use crate::names;
 
 pub const MAX_SOCKET_PATH_BYTES: usize = 103;
 
@@ -94,20 +95,21 @@ impl Paths {
         self.root.join("stacks")
     }
 
-    pub fn stack_dir(&self, id: &str) -> PathBuf {
-        self.stacks_dir().join(id)
+    pub fn stack_dir(&self, id: &str) -> Result<PathBuf> {
+        check_stack_id(id)?;
+        Ok(self.stacks_dir().join(id))
     }
 
-    pub fn supervisor_lock_path(&self, id: &str) -> PathBuf {
-        self.stack_dir(id).join("supervisor.lock")
+    pub fn supervisor_lock_path(&self, id: &str) -> Result<PathBuf> {
+        Ok(self.stack_dir(id)?.join("supervisor.lock"))
     }
 
-    pub fn processes_path(&self, id: &str) -> PathBuf {
-        self.stack_dir(id).join("processes.json")
+    pub fn processes_path(&self, id: &str) -> Result<PathBuf> {
+        Ok(self.stack_dir(id)?.join("processes.json"))
     }
 
-    pub fn activity_path(&self, id: &str) -> PathBuf {
-        self.stack_dir(id).join("last_activity")
+    pub fn activity_path(&self, id: &str) -> Result<PathBuf> {
+        Ok(self.stack_dir(id)?.join("last_activity"))
     }
 
     pub fn socket_dir(&self) -> &Path {
@@ -115,6 +117,7 @@ impl Paths {
     }
 
     pub fn socket_path(&self, id: &str) -> Result<PathBuf> {
+        check_stack_id(id)?;
         let path = self.socket_dir.join(format!("{id}.sock"));
         let len = path.as_os_str().len();
         if len > MAX_SOCKET_PATH_BYTES {
@@ -131,6 +134,14 @@ impl Paths {
     pub fn ensure_socket_dir(&self) -> Result<&Path> {
         fsutil::ensure_private_dir(&self.socket_dir)?;
         Ok(&self.socket_dir)
+    }
+}
+
+pub(crate) fn check_stack_id(id: &str) -> Result<()> {
+    if names::is_valid_stack_id(id) {
+        Ok(())
+    } else {
+        Err(Error::InvalidStackId(id.to_string()))
     }
 }
 
@@ -164,7 +175,7 @@ mod tests {
         assert_eq!(paths.root(), Path::new("/home/someone/.local/state/stako"));
         assert_eq!(paths.socket_dir(), Path::new("/tmp/stako-1234"));
         assert_eq!(
-            paths.supervisor_lock_path("abcd1234"),
+            paths.supervisor_lock_path("abcd1234").unwrap(),
             Path::new("/home/someone/.local/state/stako/stacks/abcd1234/supervisor.lock")
         );
     }
@@ -210,6 +221,15 @@ mod tests {
             long.socket_path("abcd1234"),
             Err(Error::SocketPathTooLong { .. })
         ));
+    }
+
+    #[test]
+    fn ids_are_checked_before_building_paths() {
+        let paths = Paths::with_socket_dir("/srv", "/tmp/stako-1000");
+        for id in ["..", "../x", "/etc", "ABCD1234", "abcd123", "abcd/123"] {
+            assert!(matches!(paths.stack_dir(id), Err(Error::InvalidStackId(_))));
+            assert!(paths.socket_path(id).is_err());
+        }
     }
 
     #[test]

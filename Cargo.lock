@@ -53,6 +53,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "arri"
+version = "0.86.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "45be22fd46b31a1f654f6e6190c4ba4e43bbbc505f28b65f888ac0e1dfe3c493"
+dependencies = [
+ "arri_derive",
+ "zmij",
+]
+
+[[package]]
+name = "arri_derive"
+version = "0.86.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "53022b8346d1046810f5bb1a439277b1cfc57452075615b09095bcd69e83b624"
+dependencies = [
+ "heck",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "async-trait"
 version = "0.1.92"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -949,11 +971,10 @@ version = "0.0.0"
 name = "stako-state"
 version = "0.0.0"
 dependencies = [
+ "arri",
  "getrandom 0.3.4",
  "humantime",
  "libc",
- "serde",
- "serde_json",
  "tempfile",
  "thiserror",
  "toml",

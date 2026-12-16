@@ -1,3 +1,4 @@
+use std::io;
 use std::process::{Command, Stdio};
 
 use crate::error::PortHolder;
@@ -30,15 +31,22 @@ pub(crate) fn known_holder_hint(os: Os, port: u16, command: &str) -> Option<&'st
 
 pub fn find_port_holder(port: u16) -> PortHolder {
     let found = match current_os() {
-        Os::Linux => run(&["ss", "-ltnpH"]).and_then(|out| parse_ss(&out, port)),
+        Os::Linux => {
+            let filter = format!("sport = :{port}");
+            run("ss", &["-ltnpH", filter.as_str()])
+                .ok()
+                .and_then(|out| parse_ss(&out, port))
+        }
         Os::Macos => {
             let port_arg = format!("-iTCP:{port}");
-            let args = ["-nP", port_arg.as_str(), "-sTCP:LISTEN", "-Fpc"];
-            ["lsof", "/usr/sbin/lsof"].iter().find_map(|program| {
-                let mut command = vec![*program];
-                command.extend(args);
-                run(&command).and_then(|out| parse_lsof(&out))
-            })
+            let args = ["+c", "0", "-nP", port_arg.as_str(), "-sTCP:LISTEN", "-Fpc"];
+            let output = match run("lsof", &args) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    run("/usr/sbin/lsof", &args)
+                }
+                other => other,
+            };
+            output.ok().and_then(|out| parse_lsof(&out))
         }
         Os::Other => None,
     };
@@ -48,18 +56,35 @@ pub fn find_port_holder(port: u16) -> PortHolder {
     }
 }
 
-fn run(command: &[&str]) -> Option<String> {
-    let output = Command::new(command[0])
-        .args(&command[1..])
+pub fn holder_tool_available() -> bool {
+    let probe = |program: &str| {
+        Command::new(program)
+            .arg("-h")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok()
+    };
+    match current_os() {
+        Os::Linux => probe("ss"),
+        Os::Macos => probe("lsof") || probe("/usr/sbin/lsof"),
+        Os::Other => false,
+    }
+}
+
+fn run(program: &str, args: &[&str]) -> io::Result<String> {
+    let output = Command::new(program)
+        .args(args)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    String::from_utf8(output.stdout).ok()
+        .output()?;
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 pub(crate) fn parse_ss(output: &str, port: u16) -> Option<(Option<u32>, String)> {
     let suffix = format!(":{port}");
+    const USERS: &str = "users:((\"";
     for line in output.lines() {
         let fields: Vec<&str> = line.split_whitespace().collect();
         let Some(local) = fields.get(3) else {
@@ -68,17 +93,18 @@ pub(crate) fn parse_ss(output: &str, port: u16) -> Option<(Option<u32>, String)>
         if !local.ends_with(&suffix) {
             continue;
         }
-        let Some(users) = line.find("users:((\"") else {
+        let Some(users) = line.find(USERS) else {
             continue;
         };
-        let rest = &line[users + "users:((\"".len()..];
+        let rest = &line[users + USERS.len()..];
         let Some(end) = rest.find('"') else {
             continue;
         };
         let command = rest[..end].to_string();
-        let pid = rest
+        let after_command = &rest[end + 1..];
+        let pid = after_command
             .find("pid=")
-            .map(|at| &rest[at + 4..])
+            .map(|at| &after_command[at + 4..])
             .map(|tail| {
                 tail.chars()
                     .take_while(char::is_ascii_digit)
@@ -118,6 +144,11 @@ mod tests {
         assert_eq!(parse_ss(output, 8080), Some((Some(99), "node".to_string())));
         assert_eq!(parse_ss(output, 22), None);
         assert_eq!(parse_ss(output, 543), None);
+        let tricky = "LISTEN 0 5 127.0.0.1:9000 0.0.0.0:* users:((\"pid=7\",pid=42,fd=3))";
+        assert_eq!(
+            parse_ss(tricky, 9000),
+            Some((Some(42), "pid=7".to_string()))
+        );
     }
 
     #[test]
@@ -148,16 +179,20 @@ mod tests {
     fn names_the_holder_of_a_listening_port() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        match find_port_holder(port) {
-            PortHolder::Process { pid, .. } => {
-                if let Some(pid) = pid {
-                    assert_eq!(pid, std::process::id());
-                }
+        let holder = find_port_holder(port);
+        if !holder_tool_available() {
+            eprintln!("neither ss nor lsof is installed; skipping the holder check");
+            return;
+        }
+        match holder {
+            PortHolder::Process {
+                pid: Some(pid),
+                command,
+            } => {
+                assert_eq!(pid, std::process::id());
+                assert!(!command.is_empty());
             }
-            PortHolder::Unknown => {
-                eprintln!("no port holder tool available; skipping the holder check");
-            }
-            PortHolder::Stack { .. } => unreachable!(),
+            other => panic!("expected this process to hold port {port}, found {other:?}"),
         }
     }
 }

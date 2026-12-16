@@ -126,7 +126,7 @@ The Compose project is always `stako-<id>`, never derived from the name, so it i
 
 A stack's supervisor holds an exclusive lock on its `supervisor.lock` for as long as it runs. `stako up` takes that lock first and hands it to the supervisor, so a stack is never without it while starting. The operating system releases the lock when the holder dies, even from `SIGKILL`, so a stack is `crashed` exactly when its lock can be taken. That avoids trusting process IDs, which get reused. Commands that only read, like `stako ls`, never change the registry.
 
-The lock is a `flock` lock, which belongs to the open file, so `up` and the supervisor share it across `exec`, and it stays held until the last copy of the descriptor closes. Checking liveness tries the lock on a separate descriptor, which never disturbs the holder. The supervisor sets the descriptor close-on-exec as soon as it starts, so the services it runs never inherit the lock: if they did, a stack whose supervisor died would still look alive.
+The lock is a `flock` lock, which belongs to the open file, so `up` and the supervisor share it across `exec`, and it stays held until the last copy of the descriptor closes. Checking liveness tries a shared lock on a separate descriptor, which never disturbs the holder, and two checks at once never make each other see a crashed stack as alive. The supervisor sets the descriptor close-on-exec as soon as it starts, so the services it runs never inherit the lock: if they did, a stack whose supervisor died would still look alive.
 
 ### Ports
 
@@ -140,7 +140,7 @@ stako doesn't own the machine's ports, so it has to work around three kinds of o
 
 **The operating system's ephemeral range.** Outgoing connections borrow ports from it, so a port in that range can be taken at any moment. Linux defaults to 32768–60999 and macOS to 49152–65535, but both can be changed. stako reads the current range when it allocates (`/proc/sys/net/ipv4/ip_local_port_range` on Linux, the `net.inet.ip.portrange.first` and `.last` sysctls on macOS) and never leases a block that overlaps it. If the pool and the range overlap, `stako ls` and `stako validate` say so and suggest a different pool.
 
-**Programs that are already listening.** Before leasing a block, stako tries binding every port in it on `127.0.0.1`, `::1` and `0.0.0.0`, and skips the whole block if any port is taken. A machine without IPv6 doesn't count as `::1` being taken. This catches anything running at that moment, including ports published by Docker containers that aren't stako's.
+**Programs that are already listening.** Before leasing a block, stako tries binding every port in it on `127.0.0.1`, `::1`, `0.0.0.0` and `::`, without `SO_REUSEADDR` (which on macOS would let a wildcard bind succeed next to a listener on one address), and skips the whole block if any port is taken. A machine without IPv6 doesn't count as the IPv6 addresses being taken. This catches anything running at that moment, including ports published by Docker containers that aren't stako's.
 
 **Programs that listen later, or on fixed well-known ports.** A program that starts after a block was leased can still take one of its ports. The common culprits are known, so some ports are excluded from every block:
 
@@ -151,7 +151,7 @@ A block containing an excluded port is skipped entirely, so positions inside blo
 
 **When a port is taken anyway**, the service that can't bind fails to start, and stako says which port it was and which process holds it, using `lsof` on macOS and `ss` on Linux. stako doesn't move a running stack to new ports, because other services already have the old ones in their environment. Running `stako up` again leases a different block.
 
-**Default ports** can't be moved, so `--default-ports` fails straight away if any is taken, naming the process that holds it. For holders that are part of the OS, the error also says how to free the port. The most common one: on macOS, the AirPlay Receiver (shown as `ControlCenter`) holds ports 5000 and 7000, and can be turned off in System Settings → General → AirDrop & Handoff.
+**Default ports** can't be moved, so `--default-ports` fails straight away if any is taken, naming the process that holds it, or saying that this user may not bind it (ports below 1024 without root). For holders that are part of the OS, the error also says how to free the port. The most common one: on macOS, the AirPlay Receiver (shown as `ControlCenter`) holds ports 5000 and 7000, and can be turned off in System Settings → General → AirDrop & Handoff.
 
 #### Machine config
 
@@ -171,7 +171,7 @@ Changing the pool only affects stacks started afterwards.
 
 1. Load and validate the manifest. Check the requested name is free.
 2. Run each distinct `build` command once, in the source directory. If one fails, stop: nothing has been leased yet.
-3. Holding `registry.lock`: lease ports, write the stack's entry, create its directory and take its `supervisor.lock`.
+3. Holding `registry.lock`: lease ports, create the stack's directory and take its `supervisor.lock`, then write its entry. If anything fails, the directory is removed, so the registry never lists a stack that has no directory.
 4. Copy each `artifact` into the stack directory.
 5. Snapshot the manifest and write the resolved environment.
 6. Start the supervisor detached, in its own session, with stdin, stdout and stderr on `/dev/null` and its own diagnostics in `<stack dir>/supervisor.log`. It inherits the `supervisor.lock` and a startup pipe. It reports on the pipe once its socket is listening, or writes the reason and exits if it can't start.
@@ -185,7 +185,7 @@ If `up` is interrupted, it stops whatever it has started and releases the lease 
 ### Supervisor
 
 - **Host processes** start in their own process group. Stopping sends the service's stop signal to the group, then `SIGKILL` after its timeout.
-- **Process records.** Every process group the supervisor starts is written to `processes.json` with its service, the leader's process ID and start time, and the machine's boot ID (on macOS, the boot time from `kern.boottime`). Cleanup only signals a group whose leader still has the same start time and the machine hasn't rebooted, so a reused process ID is never killed by mistake.
+- **Process records.** Every process group the supervisor starts is written to `processes.json` with its service, the leader's process ID and start time, and the machine's boot ID (on macOS, `kern.bootsessionuuid`, which unlike the boot time doesn't move when the clock changes). Cleanup only signals a group whose leader still has the same start time and is still in that group, and only if the machine hasn't rebooted, so a reused process ID is never killed by mistake. A leader that has exited but not been reaped still counts for signalling, because its group's other members may be running.
 - **Compose services.**
   - Before starting any, the supervisor runs `<compose> create` once for all the stack's selected Compose services, so concurrent starts don't race to create the project's network.
   - Each service then runs attached: `<compose> up --no-deps --no-log-prefix --no-color --exit-code-from <svc> <svc>`.
@@ -396,6 +396,8 @@ Candidates, ordered by how much they'll matter once v0.1 is in use. We'll reorde
 | 2026-12-16 | Blocks avoid the OS's ephemeral range as configured, well-known dev ports and user exclusions; a stack never moves to new ports once started | The OS and other programs take ports stako can't predict. Moving a running stack would leave services with stale addresses. |
 | 2026-12-16 | `supervisor.lock` is a `flock` lock handed to the supervisor by descriptor inheritance, and kept out of services | Locks on the open file survive `exec` and are released only when every copy closes, so `up` can hand over without a gap, and a service must never hold a copy. (W2) |
 | 2026-12-16 | `registry.json` and `processes.json` carry a format `version` | A newer stako may change them; an older one should refuse rather than misread. (W2) |
+| 2026-12-16 | A stack's directory and `supervisor.lock` are created before its registry entry is written | The registry then never lists a stack with no directory; a crash in between leaves only an unlisted directory. (W2 review) |
+| 2026-12-16 | Process records on macOS use `kern.bootsessionuuid` as the boot ID | `kern.boottime` shifts when the clock is adjusted, which would make cleanup skip live processes. (W2 review) |
 
 ## Status
 

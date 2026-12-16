@@ -3,31 +3,87 @@ mod common;
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use common::{paths, plan, range, stack, three_ports};
-use stako_state::{Error, Liveness, PortHolder, PortRange, Registry, create_stack, liveness};
+use stako_state::{
+    Error, Liveness, PortHolder, PortRange, Registry, SupervisorLock, create_stack,
+    holder_tool_available, liveness, set_inheritable,
+};
 
 const ROLE_VAR: &str = "STAKO_STATE_TEST_ROLE";
 const ROOT_VAR: &str = "STAKO_STATE_TEST_ROOT";
 const POOL_VAR: &str = "STAKO_STATE_TEST_POOL";
+const LOCK_FD_VAR: &str = "STAKO_STATE_TEST_LOCK_FD";
+const STACK_ID_VAR: &str = "STAKO_STATE_TEST_STACK_ID";
 const CHILD_PREFIX: &str = "STAKO_CHILD ";
 
-fn spawn_child(role: &str, root: &Path, pool: &str) -> Child {
-    Command::new(std::env::current_exe().unwrap())
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+struct PidGuard(i32);
+
+impl Drop for PidGuard {
+    fn drop(&mut self) {
+        unsafe { libc::kill(self.0, libc::SIGKILL) };
+    }
+}
+
+fn child_command(role: &str, root: &Path, pool: &str) -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
         .args(["--exact", "child_worker", "--nocapture", "--test-threads=1"])
         .env(ROLE_VAR, role)
         .env(ROOT_VAR, root)
         .env(POOL_VAR, pool)
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap()
+        .stderr(Stdio::inherit());
+    command
 }
 
-fn child_lines(child: &mut Child) -> impl Iterator<Item = String> + '_ {
-    BufReader::new(child.stdout.as_mut().unwrap())
+fn spawn_child(role: &str, root: &Path, pool: &str) -> ChildGuard {
+    ChildGuard(child_command(role, root, pool).spawn().unwrap())
+}
+
+fn report(line: impl std::fmt::Display) {
+    println!("{CHILD_PREFIX}{line}");
+    std::io::stdout().flush().unwrap();
+}
+
+fn sleep_forever() -> ! {
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
+
+fn eventually_crashed(paths: &stako_state::Paths, id: &str) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if liveness(paths, id).unwrap() == Liveness::Crashed {
+            return true;
+        }
+        if std::time::Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn process_exists(pid: i32) -> bool {
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+fn child_lines(child: &mut ChildGuard) -> impl Iterator<Item = String> + '_ {
+    BufReader::new(child.0.stdout.as_mut().unwrap())
         .lines()
         .map_while(Result::ok)
         .filter_map(|line| {
@@ -53,7 +109,7 @@ fn child_worker() {
                     stack("child", &three_ports(), false),
                 )
                 .unwrap();
-                println!("{CHILD_PREFIX}{}", created.entry.id);
+                report(&created.entry.id);
             }
         }
         "hold" => {
@@ -63,11 +119,25 @@ fn child_worker() {
                 stack("held", &three_ports(), false),
             )
             .unwrap();
-            println!("{CHILD_PREFIX}{}", created.entry.id);
-            std::io::stdout().flush().unwrap();
-            loop {
-                std::thread::sleep(std::time::Duration::from_secs(60));
-            }
+            report(&created.entry.id);
+            sleep_forever();
+        }
+        "adopt" => {
+            let fd: i32 = std::env::var(LOCK_FD_VAR).unwrap().parse().unwrap();
+            let id = std::env::var(STACK_ID_VAR).unwrap();
+            let lock =
+                SupervisorLock::adopt(&paths, &id, unsafe { OwnedFd::from_raw_fd(fd) }).unwrap();
+            let grandchild = ChildGuard(
+                Command::new("sleep")
+                    .arg("60")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            );
+            report(grandchild.0.id());
+            let _keep = (lock, grandchild);
+            sleep_forever();
         }
         other => panic!("unknown role {other}"),
     }
@@ -78,7 +148,7 @@ fn concurrent_leases_never_overlap() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
     let pool = range(20000, 22999);
-    let mut children: Vec<Child> = (0..5)
+    let mut children: Vec<ChildGuard> = (0..5)
         .map(|_| spawn_child("lease", &root, &pool.to_string()))
         .collect();
     let threads: Vec<_> = (0..4)
@@ -102,7 +172,7 @@ fn concurrent_leases_never_overlap() {
     let mut child_ids = 0;
     for child in &mut children {
         child_ids += child_lines(child).count();
-        assert!(child.wait().unwrap().success());
+        assert!(child.0.wait().unwrap().success());
     }
     assert_eq!(child_ids, 15);
 
@@ -137,10 +207,46 @@ fn killed_lock_holder_is_crashed() {
     let paths = paths(dir.path());
     assert_eq!(liveness(&paths, &id).unwrap(), Liveness::Alive);
     assert_eq!(liveness(&paths, &id).unwrap(), Liveness::Alive);
-    child.kill().unwrap();
-    child.wait().unwrap();
-    assert_eq!(liveness(&paths, &id).unwrap(), Liveness::Crashed);
+    child.0.kill().unwrap();
+    child.0.wait().unwrap();
+    assert!(eventually_crashed(&paths, &id));
     assert!(Registry::load(&paths).unwrap().by_id(&id).is_some());
+}
+
+#[test]
+fn lock_handoff_to_a_child_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = paths(dir.path());
+    let pool = range(31000, 31499);
+    let created = create_stack(&paths, &plan(pool, &[]), stack("handoff", &[], false)).unwrap();
+    let id = created.entry.id.clone();
+    let fd = created.lock.as_raw_fd();
+    let mut command = child_command("adopt", dir.path(), &pool.to_string());
+    command
+        .env(LOCK_FD_VAR, fd.to_string())
+        .env(STACK_ID_VAR, &id);
+    unsafe {
+        command.pre_exec(move || set_inheritable(BorrowedFd::borrow_raw(fd), true));
+    }
+    let mut child = ChildGuard(command.spawn().unwrap());
+    let grandchild: i32 = child_lines(&mut child)
+        .next()
+        .expect("child adopted the lock")
+        .parse()
+        .unwrap();
+    let _grandchild = PidGuard(grandchild);
+
+    drop(created.lock);
+    assert_eq!(liveness(&paths, &id).unwrap(), Liveness::Alive);
+
+    child.0.kill().unwrap();
+    child.0.wait().unwrap();
+    assert!(
+        process_exists(grandchild),
+        "the grandchild should outlive the child"
+    );
+    assert!(eventually_crashed(&paths, &id));
+    assert!(process_exists(grandchild));
 }
 
 #[test]
@@ -159,12 +265,19 @@ fn default_port_held_by_a_process_names_it() {
         panic!("unexpected error {error}");
     };
     assert_eq!(taken.taken[0].port, port);
-    match &taken.taken[0].holder {
-        PortHolder::Process { pid: Some(pid), .. } => assert_eq!(*pid, std::process::id()),
-        PortHolder::Process { pid: None, .. } | PortHolder::Unknown => {
-            eprintln!("port holder lookup unavailable; only the port was checked")
+    if holder_tool_available() {
+        match &taken.taken[0].holder {
+            PortHolder::Process {
+                pid: Some(pid),
+                command,
+            } => {
+                assert_eq!(*pid, std::process::id());
+                assert!(!command.is_empty());
+            }
+            other => panic!("expected this process as the holder, found {other:?}"),
         }
-        other => panic!("unexpected holder {other}"),
+    } else {
+        eprintln!("neither ss nor lsof is installed; only the port was checked");
     }
     assert!(Registry::load(&paths).unwrap().stacks.is_empty());
 }

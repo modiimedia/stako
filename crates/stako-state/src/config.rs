@@ -3,30 +3,39 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use serde::{Deserialize, Serialize};
+use arri::{Arri, Value};
 
 use crate::error::{Error, Result};
 
-pub const DEFAULT_POOL: PortRange = PortRange {
-    start: 20000,
-    end: 32767,
-};
+pub const DEFAULT_POOL: PortRange = PortRange::new(20000, 32767).unwrap();
 
 pub const BLOCK_SIZE: u16 = 100;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PortRange {
-    pub start: u16,
-    pub end: u16,
+    start: u16,
+    end: u16,
 }
 
 impl PortRange {
-    pub fn new(start: u16, end: u16) -> Option<Self> {
-        (start >= 1 && start <= end).then_some(PortRange { start, end })
+    pub const fn new(start: u16, end: u16) -> Option<Self> {
+        if start >= 1 && start <= end {
+            Some(PortRange { start, end })
+        } else {
+            None
+        }
     }
 
-    pub fn single(port: u16) -> Option<Self> {
+    pub const fn single(port: u16) -> Option<Self> {
         Self::new(port, port)
+    }
+
+    pub const fn start(&self) -> u16 {
+        self.start
+    }
+
+    pub const fn end(&self) -> u16 {
+        self.end
     }
 
     pub fn size(&self) -> u32 {
@@ -106,26 +115,59 @@ impl Default for MachineConfig {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Arri)]
+#[arri(strict)]
 struct RawConfig {
-    #[serde(default)]
     ports: Option<RawPorts>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Arri)]
+#[arri(strict)]
 struct RawPorts {
     pool: Option<String>,
-    #[serde(default)]
-    exclude: Vec<RawExclude>,
+    exclude: Option<Vec<Value>>,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum RawExclude {
-    Port(i64),
-    Range(String),
+fn toml_to_value(value: toml::Value) -> Value {
+    match value {
+        toml::Value::String(text) => Value::String(text),
+        toml::Value::Integer(number) => Value::Number(number.into()),
+        toml::Value::Float(number) => Value::Number(number.into()),
+        toml::Value::Boolean(flag) => Value::Bool(flag),
+        toml::Value::Datetime(datetime) => Value::String(datetime.to_string()),
+        toml::Value::Array(items) => Value::List(items.into_iter().map(toml_to_value).collect()),
+        toml::Value::Table(table) => table_to_value(table),
+    }
+}
+
+fn table_to_value(table: toml::Table) -> Value {
+    Value::Object(
+        table
+            .into_iter()
+            .map(|(key, value)| (key, toml_to_value(value)))
+            .collect(),
+    )
+}
+
+fn exclusion_from_value(index: usize, item: &Value) -> Result<PortRange, String> {
+    match item {
+        Value::Number(number) => number
+            .as_i64()
+            .and_then(|port| u16::try_from(port).ok())
+            .and_then(PortRange::single)
+            .ok_or_else(|| {
+                format!(
+                    "ports.exclude[{index}]: {} is not a port between 1 and 65535",
+                    number.as_f64()
+                )
+            }),
+        Value::String(text) => text
+            .parse()
+            .map_err(|error| format!("ports.exclude[{index}]: {error}")),
+        _ => Err(format!(
+            "ports.exclude[{index}]: expected a port number or a \"A-B\" range"
+        )),
+    }
 }
 
 impl MachineConfig {
@@ -157,7 +199,11 @@ impl MachineConfig {
     }
 
     pub fn parse(text: &str) -> Result<Self, String> {
-        let raw: RawConfig = toml::from_str(text).map_err(|error| error.to_string())?;
+        let table: toml::Table = text
+            .parse()
+            .map_err(|error: toml::de::Error| error.to_string())?;
+        let raw: RawConfig = arri::from_value(table_to_value(table))
+            .map_err(|error| format!("invalid machine config: {error}"))?;
         let mut config = MachineConfig::default();
         let Some(ports) = raw.ports else {
             return Ok(config);
@@ -173,19 +219,11 @@ impl MachineConfig {
             }
             config.ports.pool = range;
         }
-        for (index, item) in ports.exclude.into_iter().enumerate() {
-            let range = match item {
-                RawExclude::Port(port) => u16::try_from(port)
-                    .ok()
-                    .and_then(PortRange::single)
-                    .ok_or_else(|| {
-                        format!("ports.exclude[{index}]: {port} is not a port between 1 and 65535")
-                    })?,
-                RawExclude::Range(text) => text
-                    .parse()
-                    .map_err(|error| format!("ports.exclude[{index}]: {error}"))?,
-            };
-            config.ports.exclude.push(range);
+        for (index, item) in ports.exclude.unwrap_or_default().iter().enumerate() {
+            config
+                .ports
+                .exclude
+                .push(exclusion_from_value(index, item)?);
         }
         Ok(config)
     }
@@ -232,10 +270,18 @@ mod tests {
             "[ports]\nexclude = [0]",
             "[ports]\nexclude = [\"5-1\"]",
             "[ports]\nunknown = 1",
+            "[ports]\nexclude = [true]",
+            "[ports]\npool = 5",
             "[other]\n",
         ] {
             assert!(MachineConfig::parse(text).is_err(), "{text} should fail");
         }
+    }
+
+    #[test]
+    fn unknown_keys_are_named() {
+        let error = MachineConfig::parse("[ports]\npool = \"20000-20999\"\nspare = 1").unwrap_err();
+        assert!(error.contains("spare"), "{error}");
     }
 
     #[test]

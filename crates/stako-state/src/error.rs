@@ -17,12 +17,14 @@ pub enum Error {
     },
     #[error("{}: {message}", path.display())]
     Config { path: PathBuf, message: String },
-    #[error("{} is corrupt: {source}", path.display())]
-    Corrupt {
-        path: PathBuf,
-        #[source]
-        source: serde_json::Error,
-    },
+    #[error("{} is corrupt: {message}", path.display())]
+    Corrupt { path: PathBuf, message: String },
+    #[error("could not encode {}: {message}", path.display())]
+    Encode { path: PathBuf, message: String },
+    #[error("{field} {} is not valid UTF-8; stako only records UTF-8 paths", path.display())]
+    NonUtf8Path { field: &'static str, path: PathBuf },
+    #[error("{0:?} is not a stack id: ids are 8 lowercase letters and digits")]
+    InvalidStackId(String),
     #[error(
         "{} has format version {version}, which this stako does not understand; upgrade stako",
         path.display()
@@ -107,6 +109,7 @@ pub struct TakenPort {
 pub enum PortHolder {
     Stack { id: String, name: String },
     Process { pid: Option<u32>, command: String },
+    PermissionDenied,
     Unknown,
 }
 
@@ -130,6 +133,10 @@ impl fmt::Display for PortHolder {
                 command,
             } => write!(f, "{command} (pid {pid})"),
             PortHolder::Process { pid: None, command } => write!(f, "{command}"),
+            PortHolder::PermissionDenied => write!(
+                f,
+                "the operating system: this user may not listen on it (ports below 1024 usually need root)"
+            ),
             PortHolder::Unknown => write!(f, "an unknown process"),
         }
     }

@@ -1,7 +1,8 @@
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 
@@ -32,34 +33,67 @@ pub(crate) fn create_dir_all_private(path: &Path) -> Result<()> {
         .map_err(|error| Error::io("creating directory", path, error))
 }
 
-pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let temp = dir.join(format!(".{file_name}.{}.tmp", random_alphanumeric(8)));
-    let result = (|| {
-        let mut file = OpenOptions::new()
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn create_temp(dir: &Path, file_name: &str) -> Result<(PathBuf, File)> {
+    let mut attempts = 0;
+    loop {
+        let temp = dir.join(format!(".{file_name}.{}.tmp", random_alphanumeric(8)));
+        match OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(PRIVATE_FILE_MODE)
             .open(&temp)
-            .map_err(|error| Error::io("creating", &temp, error))?;
+        {
+            Ok(file) => return Ok((temp, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && attempts < 10 => {
+                attempts += 1;
+            }
+            Err(error) => return Err(Error::io("creating", &temp, error)),
+        }
+    }
+}
+
+fn directory_sync_unsupported(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(code) if code == libc::EINVAL || code == libc::EROFS || code == libc::ENOSYS
+    )
+}
+
+fn sync_dir(dir: &Path) -> Result<()> {
+    let handle = File::open(dir).map_err(|error| Error::io("opening", dir, error))?;
+    match handle.sync_all() {
+        Ok(()) => Ok(()),
+        Err(error) if directory_sync_unsupported(&error) => Ok(()),
+        Err(error) => Err(Error::io("flushing", dir, error)),
+    }
+}
+
+pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+    let dir = parent_dir(path);
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let (temp, mut file) = create_temp(dir, &file_name)?;
+    let result = (|| {
         file.write_all(contents)
             .map_err(|error| Error::io("writing", &temp, error))?;
         file.sync_all()
             .map_err(|error| Error::io("flushing", &temp, error))?;
-        fs::rename(&temp, path).map_err(|error| Error::io("replacing", path, error))?;
-        if let Ok(dir_handle) = File::open(dir) {
-            let _ = dir_handle.sync_all();
-        }
-        Ok(())
+        fs::rename(&temp, path).map_err(|error| Error::io("replacing", path, error))
     })();
-    if result.is_err() {
+    drop(file);
+    if let Err(error) = result {
         let _ = fs::remove_file(&temp);
+        return Err(error);
     }
-    result
+    sync_dir(dir)
 }
 
 pub(crate) fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
@@ -70,7 +104,17 @@ pub(crate) fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
+fn without_trailing_slashes(path: &Path) -> &Path {
+    let bytes = path.as_os_str().as_bytes();
+    let mut end = bytes.len();
+    while end > 1 && bytes[end - 1] == b'/' {
+        end -= 1;
+    }
+    Path::new(std::ffi::OsStr::from_bytes(&bytes[..end]))
+}
+
 pub fn ensure_private_dir(path: &Path) -> Result<()> {
+    let path = without_trailing_slashes(path);
     match DirBuilder::new().mode(PRIVATE_DIR_MODE).create(path) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -80,6 +124,7 @@ pub fn ensure_private_dir(path: &Path) -> Result<()> {
 }
 
 pub fn check_private_dir(path: &Path) -> Result<()> {
+    let path = without_trailing_slashes(path);
     let unsafe_dir = |reason: &str| Error::UnsafeDirectory {
         path: path.to_path_buf(),
         reason: reason.to_string(),
@@ -153,6 +198,48 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let error = ensure_private_dir(&link).unwrap_err();
         assert!(error.to_string().contains("symbolic link"), "{error}");
+    }
+
+    #[test]
+    fn private_dir_refuses_symlinks_with_trailing_slashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        ensure_private_dir(&target).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        for suffix in ["/", "//"] {
+            let with_slash = PathBuf::from(format!("{}{suffix}", link.display()));
+            for result in [
+                check_private_dir(&with_slash),
+                ensure_private_dir(&with_slash),
+            ] {
+                let error = result.unwrap_err();
+                assert!(error.to_string().contains("symbolic link"), "{error}");
+            }
+        }
+        assert_eq!(without_trailing_slashes(Path::new("/")), Path::new("/"));
+        assert_eq!(without_trailing_slashes(Path::new("a//")), Path::new("a"));
+    }
+
+    #[test]
+    fn atomic_write_to_a_bare_file_name_uses_the_current_dir() {
+        assert_eq!(parent_dir(Path::new("registry.json")), Path::new("."));
+        assert_eq!(parent_dir(Path::new("/a/b")), Path::new("/a"));
+    }
+
+    #[test]
+    fn failed_atomic_write_leaves_existing_files_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("missing").join("file.json");
+        assert!(write_atomic(&target, b"x").is_err());
+        let path = dir.path().join("file.json");
+        write_atomic(&path, b"one").unwrap();
+        let dir_as_target = dir.path().join("sub");
+        fs::create_dir(&dir_as_target).unwrap();
+        fs::write(dir_as_target.join("keep"), b"keep").unwrap();
+        assert!(write_atomic(&dir_as_target, b"x").is_err());
+        assert_eq!(fs::read(dir_as_target.join("keep")).unwrap(), b"keep");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]

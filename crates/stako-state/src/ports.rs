@@ -1,30 +1,18 @@
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 
 use crate::config::{BLOCK_SIZE, MachineConfig, PortRange};
 use crate::error::{DefaultPortsTaken, Error, NoFreeBlock, PortHolder, Result, TakenPort};
 use crate::holder::{self, Os};
+use crate::probe::{PortProbe, ReuseAddress, port_is_free, probe_port};
 use crate::registry::{LeasedPort, Registry};
 
 pub const BUILTIN_EXCLUSIONS: &[PortRange] = &[
-    PortRange {
-        start: 27017,
-        end: 27019,
-    },
-    PortRange {
-        start: 27036,
-        end: 27037,
-    },
+    PortRange::new(27017, 27019).unwrap(),
+    PortRange::new(27036, 27037).unwrap(),
 ];
 
-const LINUX_DEFAULT_EPHEMERAL: PortRange = PortRange {
-    start: 32768,
-    end: 60999,
-};
-const MACOS_DEFAULT_EPHEMERAL: PortRange = PortRange {
-    start: 49152,
-    end: 65535,
-};
+const LINUX_DEFAULT_EPHEMERAL: PortRange = PortRange::new(32768, 60999).unwrap();
+const MACOS_DEFAULT_EPHEMERAL: PortRange = PortRange::new(49152, 65535).unwrap();
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PortRequest {
@@ -76,14 +64,11 @@ impl PortPlan {
 
     pub fn blocks(&self) -> impl Iterator<Item = PortRange> + '_ {
         let pool = self.pool;
-        (u32::from(pool.start)..=u32::from(pool.end))
+        (u32::from(pool.start())..=u32::from(pool.end()))
             .step_by(usize::from(BLOCK_SIZE))
             .map(|start| (start, start + u32::from(BLOCK_SIZE) - 1))
-            .take_while(move |(_, end)| *end <= u32::from(pool.end))
-            .map(|(start, end)| PortRange {
-                start: start as u16,
-                end: end as u16,
-            })
+            .take_while(move |(_, end)| *end <= u32::from(pool.end()))
+            .filter_map(|(start, end)| PortRange::new(start as u16, end as u16))
     }
 
     pub fn block_is_eligible(&self, block: &PortRange) -> bool {
@@ -121,7 +106,7 @@ fn parse_linux_range(text: &str) -> Option<PortRange> {
 
 #[cfg(target_os = "macos")]
 fn read_os_ephemeral_range() -> Option<PortRange> {
-    fn sysctl_int(name: &std::ffi::CStr) -> Option<i64> {
+    fn sysctl_int(name: &std::ffi::CStr) -> Option<u16> {
         let mut value: libc::c_int = 0;
         let mut size = std::mem::size_of::<libc::c_int>();
         let status = unsafe {
@@ -133,11 +118,14 @@ fn read_os_ephemeral_range() -> Option<PortRange> {
                 0,
             )
         };
-        (status == 0).then_some(i64::from(value))
+        if status != 0 || size != std::mem::size_of::<libc::c_int>() {
+            return None;
+        }
+        u16::try_from(value).ok()
     }
     let first = sysctl_int(c"net.inet.ip.portrange.first")?;
     let last = sysctl_int(c"net.inet.ip.portrange.last")?;
-    PortRange::new(u16::try_from(first).ok()?, u16::try_from(last).ok()?)
+    PortRange::new(first.min(last), first.max(last))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -145,31 +133,8 @@ fn read_os_ephemeral_range() -> Option<PortRange> {
     None
 }
 
-fn is_ipv6_unavailable(error: &std::io::Error) -> bool {
-    matches!(
-        error.raw_os_error(),
-        Some(code) if code == libc::EADDRNOTAVAIL
-            || code == libc::EAFNOSUPPORT
-            || code == libc::EPROTONOSUPPORT
-    )
-}
-
-pub fn port_is_free(port: u16) -> bool {
-    let probes = [
-        (IpAddr::V4(Ipv4Addr::LOCALHOST), false),
-        (IpAddr::V6(Ipv6Addr::LOCALHOST), true),
-        (IpAddr::V4(Ipv4Addr::UNSPECIFIED), false),
-    ];
-    probes.iter().all(|(address, is_ipv6)| {
-        match TcpListener::bind(SocketAddr::new(*address, port)) {
-            Ok(_) => true,
-            Err(error) => *is_ipv6 && is_ipv6_unavailable(&error),
-        }
-    })
-}
-
 pub fn range_is_free(range: &PortRange) -> bool {
-    (range.start..=range.end).all(port_is_free)
+    (range.start()..=range.end()).all(port_is_free)
 }
 
 fn validate_requests(requests: &[PortRequest], default_ports: bool) -> Result<()> {
@@ -222,7 +187,7 @@ pub fn lease_ports(
     let block = find_free_block(registry, plan)?;
     Ok(requests
         .iter()
-        .zip(block.start..=block.end)
+        .zip(block.start()..=block.end())
         .map(|(request, port)| LeasedPort {
             service: request.service.clone(),
             name: request.name.clone(),
@@ -251,10 +216,11 @@ fn claim_default_ports(registry: &Registry, requests: &[PortRequest]) -> Result<
                 id: stack.id.clone(),
                 name: stack.name.clone(),
             }),
-            None if !port_is_free(request.default) => {
-                Some(holder::find_port_holder(request.default))
-            }
-            None => None,
+            None => match probe_port(request.default, ReuseAddress::On) {
+                PortProbe::Free => None,
+                PortProbe::PermissionDenied => Some(PortHolder::PermissionDenied),
+                PortProbe::Busy => Some(holder::find_port_holder(request.default)),
+            },
         };
         if let Some(holder) = holder {
             taken.push(TakenPort {
@@ -326,7 +292,7 @@ mod tests {
         );
         assert_eq!(parse_linux_range("garbage"), None);
         let current = os_ephemeral_range();
-        assert!(current.start <= current.end);
+        assert!(current.start() <= current.end());
     }
 
     #[test]
@@ -361,7 +327,7 @@ mod tests {
 
     #[test]
     fn busy_port_is_not_free() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         assert!(!port_is_free(port));
         drop(listener);
