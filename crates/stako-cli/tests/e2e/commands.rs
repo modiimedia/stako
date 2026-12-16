@@ -2,7 +2,7 @@ use std::net::TcpListener;
 
 use stako_cli::output::{ServicesOutput, StackInfo, StackList, ValidateOutput};
 use stako_state::StackState;
-use stako_supervisor::ServiceState;
+use stako_supervisor::{STACK_FILE, ServiceState};
 
 use crate::SIMPLE;
 use crate::support::{Fixture, OWNER};
@@ -74,6 +74,20 @@ fn up_status_env_exec_and_down() {
     assert_eq!(exit.code(), 9);
     let missing = fixture.stako(&["one", "exec", "--", "no-such-command-anywhere"]);
     assert_eq!(missing.code(), 127, "{missing:#?}");
+    let not_executable = fixture.work.join("stako.yaml");
+    let refused = fixture.stako(&["one", "exec", "--", not_executable.to_str().unwrap()]);
+    assert_eq!(refused.code(), 126, "{refused:#?}");
+    let by_id = fixture.stako(&[&up.id, "exec", "--", "sh", "-c", "echo $STAKO_STACK_ID"]);
+    by_id.ok();
+    assert_eq!(by_id.stdout.trim(), up.id);
+    let stack_file = fixture.paths.stack_dir(&up.id).unwrap().join(STACK_FILE);
+    let moved = stack_file.with_extension("moved");
+    std::fs::rename(&stack_file, &moved).unwrap();
+    let broken = fixture.stako(&["one", "exec", "--", "true"]);
+    assert_eq!(broken.code(), 125, "{broken:#?}");
+    std::fs::rename(&moved, &stack_file).unwrap();
+    let no_stack = fixture.stako(&["nothing-here", "exec", "--", "true"]);
+    assert_eq!(no_stack.code(), 3, "{no_stack:#?}");
 
     let down = fixture.stako(&["one", "down"]);
     down.ok();
@@ -104,17 +118,21 @@ services:
 "#;
     let fixture = Fixture::new(manifest);
     fixture.up(&["--name", "quotes"]);
-    let env = fixture.stako(&["quotes", "env"]);
-    env.ok();
-    let script = format!(
-        "{}\nprintf '%s|%s|%s|%s|%s' \"$SPACES\" \"$SINGLE\" \"$DOUBLE\" \"$DOLLAR\" \"$NEWLINE\"",
-        env.stdout
-    );
-    let output = std::process::Command::new("sh")
-        .arg("-c")
+    let script = "set -e; eval \"$(\"$STAKO\" quotes env)\"; printf '%s|%s|%s|%s|%s' \"$SPACES\" \"$SINGLE\" \"$DOUBLE\" \"$DOLLAR\" \"$NEWLINE\"";
+    let command = fixture.command(&[]);
+    let mut sh = std::process::Command::new("sh");
+    sh.arg("-c")
         .arg(script)
-        .output()
-        .expect("sh runs");
+        .env("STAKO", command.get_program())
+        .current_dir(&fixture.work);
+    for (key, value) in command.get_envs() {
+        match value {
+            Some(value) => sh.env(key, value),
+            None => sh.env_remove(key),
+        };
+    }
+    let output = sh.output().expect("sh runs");
+    assert!(output.status.success(), "{output:#?}");
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         "a b  c|it's quoted|say \"hi\"|$HOME and `cmd` and \\|line one\nline two"
@@ -253,7 +271,7 @@ fn stop_start_and_restart_services() {
     assert_ne!(worker.pid, before);
 
     let unknown = fixture.stako(&["svc", "start", "nope"]);
-    assert_eq!(unknown.code(), 1);
+    assert_eq!(unknown.code(), 2);
     assert!(unknown.stderr.contains("nope"), "{}", unknown.stderr);
     let help = fixture.stako(&["svc", "stop", "--help"]);
     help.ok();

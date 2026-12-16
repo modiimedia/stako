@@ -44,7 +44,7 @@ pub fn ls(ctx: &Ctx, args: LsArgs) -> Result<Exit> {
         eprintln!("No stacks. Start one with `stako up`.");
         return Ok(Exit::Success);
     }
-    emit(&render(&stacks, args.long));
+    emit(&render(&stacks, args.long))?;
     Ok(Exit::Success)
 }
 
@@ -108,17 +108,7 @@ fn render(stacks: &[StackInfo], long: bool) -> String {
         let created = age(time(&stack.created_at), now);
         let active = ago(time(&stack.last_activity), now);
         if long {
-            let ports = match (stack.ports.first(), stack.ports.last()) {
-                (Some(first), Some(last)) if stack.default_ports => {
-                    format!("default ({}…{})", first.port, last.port)
-                }
-                (Some(_), Some(_)) => {
-                    let low = stack.ports.iter().map(|port| port.port).min().unwrap_or(0);
-                    let high = stack.ports.iter().map(|port| port.port).max().unwrap_or(0);
-                    format!("{low}-{high}")
-                }
-                _ => "—".to_owned(),
-            };
+            let ports = port_summary(stack);
             let labels: Vec<String> = stack
                 .labels
                 .iter()
@@ -156,4 +146,48 @@ fn render(stacks: &[StackInfo], long: bool) -> String {
         }
     }
     table.render()
+}
+
+fn port_summary(stack: &StackInfo) -> String {
+    let ports: Vec<u16> = stack.ports.iter().map(|port| port.port).collect();
+    port_list(ports, stack.default_ports)
+}
+
+fn port_list(mut ports: Vec<u16>, default_ports: bool) -> String {
+    ports.sort_unstable();
+    ports.dedup();
+    let (Some(low), Some(high)) = (ports.first(), ports.last()) else {
+        return "—".to_owned();
+    };
+    let contiguous = usize::from(high - low) + 1 == ports.len();
+    let list = if low == high {
+        low.to_string()
+    } else if contiguous {
+        format!("{low}-{high}")
+    } else {
+        ports
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    if default_ports {
+        format!("default ({list})")
+    } else {
+        list
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ports_are_summarised() {
+        assert_eq!(port_list(vec![], false), "—");
+        assert_eq!(port_list(vec![20000], false), "20000");
+        assert_eq!(port_list(vec![20001, 20000, 20002], false), "20000-20002");
+        assert_eq!(port_list(vec![8000], true), "default (8000)");
+        assert_eq!(port_list(vec![8080, 5432], true), "default (5432,8080)");
+    }
 }

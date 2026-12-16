@@ -1,6 +1,7 @@
 pub mod cli;
 mod commands;
 mod context;
+mod environment;
 pub mod error;
 mod format;
 mod grammar;
@@ -110,17 +111,27 @@ fn run(args: Vec<OsString>) -> Result<Exit> {
             });
         }
     };
-    let command = cli.command;
+    let runs_a_command = matches!(cli.command, Command::Run(_) | Command::Exec(_));
+    dispatch(split.stack, cli.command).map_err(|error| {
+        if runs_a_command && error.exit == Exit::Failure {
+            error.with_exit(Exit::Code(Exit::STAKO_FAILED))
+        } else {
+            error
+        }
+    })
+}
+
+fn dispatch(stack: Option<String>, command: Command) -> Result<Exit> {
     let ctx = Ctx::from_env()?;
     let global = |name: &str| -> Result<()> {
-        match &split.stack {
+        match &stack {
             Some(stack) => Err(CliError::usage(format!(
                 "`{name}` isn't a stack command; run `stako {name}` without `{stack}`"
             ))),
             None => Ok(()),
         }
     };
-    let target = |command: &Command| ctx.target(split.stack.as_deref(), command.name());
+    let target = |command: &Command| ctx.target(stack.as_deref(), command.name());
     match command {
         Command::Up(args) => {
             global("up")?;

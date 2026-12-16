@@ -12,7 +12,7 @@ mod startup;
 mod supervise;
 mod supervisor;
 
-pub use cleanup::{KILL_WAIT, LeftoverCleanup, remove_compose_project, stop_leftover_processes};
+pub use cleanup::{KILL_WAIT, LeftoverCleanup, stop_leftover_processes};
 pub use client::{Client, ClientError, LogFollower};
 pub use drivers::{
     COMPOSE_VARIABLE_PREFIX, ComposeDriver, DEFAULT_COMPOSE_COMMAND, DriverError, Drivers,

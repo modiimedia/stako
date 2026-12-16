@@ -14,12 +14,13 @@ use stako_supervisor::{
 
 use crate::cli::{SUPERVISE_COMMAND, StartArgs};
 use crate::context::Ctx;
+use crate::environment::without_outside_stack;
 use crate::error::{CliError, Result};
 use crate::logread::{last_lines, last_supervisor_lines};
 use crate::output::StartFailure;
 use crate::owner::stack_labels;
-use crate::signals::{self, Received, Signals};
-use crate::teardown;
+use crate::signals::{self, Blocked};
+use crate::teardown::{self, SupervisorPid};
 
 pub const FAILURE_LOG_LINES: usize = 30;
 
@@ -34,6 +35,8 @@ pub struct Launched {
     pub entry: StackEntry,
     pub stack: ResolvedStack,
     pub process: SupervisorProcess,
+    pub supervisor: Option<SupervisorPid>,
+    blocked: Option<Blocked>,
 }
 
 pub struct Prepared {
@@ -42,13 +45,13 @@ pub struct Prepared {
     pub labels: BTreeMap<String, String>,
 }
 
-pub fn prepare(options: &LaunchOptions) -> Result<Prepared> {
+pub fn prepare(paths: &Paths, options: &LaunchOptions) -> Result<Prepared> {
     let labels = stack_labels(&options.start.labels, options.start.purpose.as_deref())?;
     let cwd = std::env::current_dir()?;
     let manifest = Manifest::discover(&cwd)?;
     let selected = manifest.profile_services(options.start.profile.as_deref())?;
     if let Some(name) = &options.name {
-        check_name_available(&Ctx::from_env()?.paths, name)?;
+        check_name_available(paths, name)?;
     }
     Ok(Prepared {
         manifest,
@@ -82,6 +85,7 @@ pub fn launch(ctx: &Ctx, options: &LaunchOptions, prepared: Prepared) -> Result<
     } = prepared;
     let config = MachineConfig::load()?;
     let plan = PortPlan::for_machine(&config);
+    let blocked = signals::block();
     let created = create_stack(
         &ctx.paths,
         &plan,
@@ -100,11 +104,13 @@ pub fn launch(ctx: &Ctx, options: &LaunchOptions, prepared: Prepared) -> Result<
         },
     )?;
     let entry = created.entry.clone();
-    match start_supervisor(ctx, &manifest, &selected, created) {
+    match start_supervisor(ctx, &manifest, &selected, created, &blocked) {
         Ok((stack, process)) => Ok(Launched {
             entry,
             stack,
+            supervisor: SupervisorPid::capture(process.child.id()),
             process,
+            blocked: Some(blocked),
         }),
         Err((error, lock)) => {
             let _ = remove_stack(&ctx.paths, &entry.id);
@@ -119,6 +125,7 @@ fn start_supervisor(
     manifest: &Manifest,
     selected: &BTreeSet<String>,
     created: CreatedStack,
+    blocked: &Blocked,
 ) -> Result<(ResolvedStack, SupervisorProcess), (CliError, stako_state::SupervisorLock)> {
     let CreatedStack { entry, lock } = created;
     let prepared = write_stack(&ctx.paths, &entry, manifest, selected);
@@ -131,6 +138,8 @@ fn start_supervisor(
         Err(error) => return Err((error.into(), lock)),
     };
     command.arg(SUPERVISE_COMMAND).arg(&entry.id);
+    without_outside_stack(&mut command);
+    blocked.restore_in_child(&mut command);
     match spawn_supervisor(command, &lock) {
         Ok(process) => {
             drop(lock);
@@ -244,6 +253,7 @@ pub enum Phase {
     Starting,
     Running,
     Finished,
+    Removing,
     Interrupted,
 }
 
@@ -304,21 +314,37 @@ pub fn park_forever() -> ! {
 }
 
 pub fn remove_on_interrupt(
-    signals: Signals,
-    paths: Paths,
-    entry: StackEntry,
-    supervisor_pid: u32,
-    guard: PhaseGuard,
-    mut after_start: impl FnMut(Received) + Send + 'static,
-) -> std::io::Result<()> {
-    signals.listen(move |received| {
-        if guard.interrupt_if_starting() {
-            eprintln!("stako: interrupted; removing stack {}", entry.name);
-            if let Err(error) = teardown::remove(&paths, &entry, Some(supervisor_pid)) {
-                eprintln!("stako: {error}");
+    launched: &mut Launched,
+    paths: &Paths,
+    guard: &PhaseGuard,
+    mut after_start: impl FnMut(libc::c_int) + Send + 'static,
+) -> Result<()> {
+    let listening = signals::install().and_then(|signals| {
+        let paths = paths.clone();
+        let entry = launched.entry.clone();
+        let supervisor = launched.supervisor;
+        let guard = guard.clone();
+        signals.listen(move |signal| {
+            if guard.interrupt_if_starting() {
+                eprintln!("stako: interrupted; removing stack {}", entry.name);
+                if let Err(error) = teardown::remove(&paths, &entry, supervisor) {
+                    eprintln!("stako: {error}");
+                }
+                std::process::exit(i32::from(signals::exit_code_for(signal)));
             }
-            std::process::exit(i32::from(signals::exit_code_for(received.signal)));
+            after_start(signal);
+        })
+    });
+    if let Err(error) = listening {
+        guard.advance(Phase::Interrupted);
+        let removed = teardown::remove(paths, &launched.entry, launched.supervisor);
+        let mut message = format!("could not handle signals: {error}");
+        if let Err(removal) = removed {
+            message.push_str(&format!("\nThe stack was not removed: {removal}"));
         }
-        after_start(received);
-    })
+        launched.blocked = None;
+        return Err(CliError::failed(message));
+    }
+    launched.blocked = None;
+    Ok(())
 }

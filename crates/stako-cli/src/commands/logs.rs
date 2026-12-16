@@ -1,14 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::SystemTime;
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::{Duration, SystemTime};
 
 use stako_state::StackEntry;
-use stako_supervisor::{Client, ClientError, LogFollower, StackFile};
+use stako_supervisor::{Client, ClientError, LogFollower, LogLine, StackFile};
 
 use crate::cli::LogsArgs;
 use crate::context::Ctx;
 use crate::error::{CliError, Exit, Result};
 use crate::format::rfc3339;
-use crate::logread::{Entry, logged_services, merged_entries};
+use crate::logread::{Entry, LastRead, logged_services, merged_entries};
 use crate::output::{LogOutput, emit};
 
 pub fn logs(ctx: &Ctx, entry: &StackEntry, args: LogsArgs) -> Result<Exit> {
@@ -31,21 +33,23 @@ pub fn logs(ctx: &Ctx, entry: &StackEntry, args: LogsArgs) -> Result<Exit> {
     let limit = if args.all { None } else { Some(args.tail) };
     let follower = if args.follow {
         match Client::connect(&ctx.paths, &entry.id) {
-            Ok(client) => Some(client.follow_logs(&services_for_request(&args, &services))?),
+            Ok(client) => Some(drain(
+                client.follow_logs(&services_for_request(&args, &services))?,
+            )?),
             Err(ClientError::NotRunning { .. }) => None,
             Err(error) => return Err(error.into()),
         }
     } else {
         None
     };
-    let entries = merged_entries(&ctx.paths, &entry.id, &services, since.as_deref(), limit)?;
+    let merged = merged_entries(&ctx.paths, &entry.id, &services, since.as_deref(), limit)?;
     let printer = Printer {
         json: args.json,
         prefix: services.len() > 1,
         width: services.iter().map(String::len).max().unwrap_or(0),
     };
     let mut out = String::new();
-    for line in &entries {
+    for line in &merged.entries {
         printer.push(&mut out, line);
         if out.len() > 64 * 1024 {
             printer.flush(&mut out)?;
@@ -62,7 +66,30 @@ pub fn logs(ctx: &Ctx, entry: &StackEntry, args: LogsArgs) -> Result<Exit> {
         );
         return Ok(Exit::Failure);
     };
-    follow(follower, &entries, &printer)
+    follow(follower, merged.last_read, since.as_deref(), &printer)
+}
+
+type Followed = std::result::Result<LogLine, ClientError>;
+
+fn drain(mut follower: LogFollower) -> Result<Receiver<Followed>> {
+    follower.set_timeout(None)?;
+    let (sender, receiver) = mpsc::channel();
+    thread::Builder::new()
+        .name("follow-logs".to_owned())
+        .spawn(move || {
+            loop {
+                let next = match follower.next_line() {
+                    Ok(Some(line)) => Ok(line),
+                    Ok(None) => return,
+                    Err(error) => Err(error),
+                };
+                let failed = next.is_err();
+                if sender.send(next).is_err() || failed {
+                    return;
+                }
+            }
+        })?;
+    Ok(receiver)
 }
 
 fn services_for_request(args: &LogsArgs, services: &[String]) -> Vec<String> {
@@ -88,11 +115,34 @@ fn parse_since(text: &str) -> Result<String> {
             .unwrap_or(SystemTime::UNIX_EPOCH);
         return Ok(rfc3339(since));
     }
-    match humantime::parse_rfc3339_weak(text) {
-        Ok(time) => Ok(rfc3339(time)),
-        Err(_) => Err(CliError::usage(format!(
-            "invalid --since {text:?}: give a duration such as 30s, 5m or 2h, or an RFC 3339 time"
-        ))),
+    parse_time(text).map(rfc3339).ok_or_else(|| {
+        CliError::usage(format!(
+            "invalid --since {text:?}: give a duration such as 30s, 5m or 2h, or an RFC 3339 time such as 2026-12-16T09:30:00Z or 2026-12-16T09:30:00+02:00"
+        ))
+    })
+}
+
+fn parse_time(text: &str) -> Option<SystemTime> {
+    let offset_at = text.len().checked_sub(6)?;
+    let (local, offset) = match (text.get(offset_at..), text.get(..offset_at)) {
+        (Some(offset), Some(local))
+            if offset.starts_with(['+', '-']) && offset.as_bytes()[3] == b':' =>
+        {
+            (local, offset)
+        }
+        _ => return humantime::parse_rfc3339_weak(text).ok(),
+    };
+    let hours: u64 = offset.get(1..3)?.parse().ok()?;
+    let minutes: u64 = offset.get(4..6)?.parse().ok()?;
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
+    let shift = Duration::from_secs(hours * 3600 + minutes * 60);
+    let time = humantime::parse_rfc3339_weak(local).ok()?;
+    if offset.starts_with('+') {
+        time.checked_sub(shift)
+    } else {
+        time.checked_add(shift)
     }
 }
 
@@ -128,43 +178,35 @@ impl Printer {
     }
 
     fn flush(&self, out: &mut String) -> Result<()> {
-        emit(out);
+        emit(out)?;
         out.clear();
         Ok(())
     }
 }
 
-fn follow(mut follower: LogFollower, printed: &[Entry], printer: &Printer) -> Result<Exit> {
-    let mut seen: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
-    for entry in printed {
-        let last = seen
-            .entry(entry.service.clone())
-            .or_insert_with(|| (entry.time.clone(), Vec::new()));
-        if entry.time > last.0 {
-            *last = (entry.time.clone(), Vec::new());
-        }
-        if entry.time == last.0 {
-            last.1.push(entry.text.clone());
-        }
-    }
+fn follow(
+    lines: Receiver<Followed>,
+    mut last_read: BTreeMap<String, LastRead>,
+    since: Option<&str>,
+    printer: &Printer,
+) -> Result<Exit> {
     let mut out = String::new();
-    loop {
-        let line = match follower.next_line() {
-            Ok(Some(line)) => line,
-            Ok(None) => return Ok(Exit::Success),
-            Err(error) => return Err(error.into()),
-        };
-        if let Some((time, texts)) = seen.get_mut(&line.service) {
-            if line.time < *time {
+    for line in lines {
+        let line = line?;
+        if since.is_some_and(|since| line.time.as_str() < since) {
+            continue;
+        }
+        if let Some(read) = last_read.get_mut(&line.service) {
+            if line.time < read.time {
                 continue;
             }
-            if line.time == *time {
-                if let Some(position) = texts.iter().position(|text| *text == line.line) {
-                    texts.remove(position);
+            if line.time == read.time {
+                if let Some(position) = read.texts.iter().position(|text| *text == line.line) {
+                    read.texts.remove(position);
                     continue;
                 }
             } else {
-                seen.remove(&line.service);
+                last_read.remove(&line.service);
             }
         }
         printer.push(
@@ -176,5 +218,30 @@ fn follow(mut follower: LogFollower, printed: &[Entry], printer: &Printer) -> Re
             },
         );
         printer.flush(&mut out)?;
+    }
+    Ok(Exit::Success)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_with_offsets_are_converted_to_utc() {
+        let utc = |text: &str| parse_time(text).map(rfc3339);
+        assert_eq!(
+            utc("2026-12-16T09:30:00Z").as_deref(),
+            Some("2026-12-16T09:30:00.000Z")
+        );
+        assert_eq!(
+            utc("2026-12-16T11:30:00+02:00").as_deref(),
+            Some("2026-12-16T09:30:00.000Z")
+        );
+        assert_eq!(
+            utc("2026-12-16T03:30:00-06:00").as_deref(),
+            Some("2026-12-16T09:30:00.000Z")
+        );
+        assert_eq!(utc("2026-12-16T09:30:00+25:00"), None);
+        assert_eq!(utc("yesterday"), None);
     }
 }

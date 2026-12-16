@@ -8,12 +8,12 @@ The crate is a library (`stako_cli`) plus a two-line `main.rs`, so the end-to-en
 
 The grammar is `stako <command>` for global commands and `stako <stack> <command>` for stack commands. clap can't parse a leading free word, so `grammar::split` runs first:
 
-1. If the first word is an option or a known command, nothing is taken off. For a stack command whose next word is a registered stack (and not a service of the `$STAKO_STACK` stack), or any bare word after `status`, `env` or `down`, it fails with the corrected command line: `` `x` is a stack, and the stack name goes first: run `stako x logs --tail 5` ``.
+1. If the first word is an option or a known command, nothing is taken off. For a stack command, the first argument that isn't an option or an option's value (found from the clap definition, up to `--`) is checked: if it is a registered stack (and not a service of the `$STAKO_STACK` stack), or any bare word after `status`, `env` or `down`, it fails with the corrected command line: `` `x` is a stack, and the stack name goes first: run `stako x logs --tail 5` ``.
 2. Otherwise the first word is the stack, and the rest goes to clap. A global command after a stack name, a missing command, and an unknown word each get their own message.
 
 clap then parses `stako <rest>` into `cli::Command`, one enum for every command, so `stako --help` lists them all; stack commands override their usage line to show `<STACK>`. Doc comments on the clap types are the `--help` text.
 
-A stack command's target is the explicit name, then `$STAKO_STACK`; a name or an id is accepted. With neither, the command fails and lists the stacks on the machine.
+A stack command's target is the explicit name, then `$STAKO_STACK`; an id or a name is accepted, the id first. `stako-state` keeps names and ids apart: a name can't be another stack's id, and a new id is never another stack's name. With neither, the command fails and lists the stacks on the machine.
 
 `__supervise <id>` is handled in `main` before any parsing: it calls `SuperviseArgs::from_inherited_fds` first thing, then `supervise`.
 
@@ -21,14 +21,14 @@ A stack command's target is the explicit name, then `$STAKO_STACK`; a name or an
 
 | Command | What it uses |
 |---|---|
-| `up` | `Manifest::discover`, `profile_services`, `check_name_available` (with `--name`), then `signals::install`, `MachineConfig::load` + `PortPlan::for_machine`, `create_stack` (which leases ports and takes `supervisor.lock`), `record_activity`, a copy of `stako.yaml` into the stack directory, `Manifest::resolve`, `StackFile::write`, `spawn_supervisor` with `current_exe() __supervise <id>`, then `StartupReader::wait_until_ready` for progress and `Client::status` for the result. |
-| `run` | The same as `up`, then the command as a child with `client_env`, then the teardown below. |
+| `up` | `Manifest::discover`, `profile_services`, `check_name_available` (with `--name`), then `MachineConfig::load` + `PortPlan::for_machine`, `signals::block`, `create_stack` (which leases ports and takes `supervisor.lock`), `record_activity`, a copy of `stako.yaml` into the stack directory, `Manifest::resolve`, `StackFile::write`, `spawn_supervisor` with `current_exe() __supervise <id>` (without inherited `STAKO_STACK*`), then `signals::install`, then `StartupReader::wait_until_ready` for progress and `Client::status` for the result. |
+| `run` | The same as `up`, then the command as a child with the stack's environment (see `environment.rs`), then the teardown below. |
 | `ls` | `Registry::load`, then per stack (in parallel threads) `liveness` and `Client::status`, `last_activity`. |
-| `prune` | The same state check, then the teardown below for crashed stacks (and with `--idle`, idle ones). |
+| `prune` | `liveness` alone (it never asks a live supervisor for its status), `last_activity` with `--idle`, then the teardown below. |
 | `validate` | `Manifest::find` + `load`, `PortPlan` for an example block (no probing, no lease), `Manifest::resolve` with example facts. |
 | `status` | `liveness` and `Client::status`. |
-| `exec`, `env` | `StackFile::read` for `client_env`; `exec` replaces itself with `CommandExt::exec`. |
-| `logs` | `log_files` read from disk; with `-f`, `Client::follow_logs`. |
+| `exec`, `env` | `StackFile::read` for `client_env`, checked for valid names and values without NUL; `exec` drops inherited `STAKO_STACK*` (and `COMPOSE_*` in a Compose stack) and replaces itself with `CommandExt::exec`. |
+| `logs` | `log_files` and `log_path` read from disk; with `-f`, `Client::follow_logs`. |
 | `start`, `stop`, `restart` | `Client::start` / `stop` / `restart`. |
 | `down` | The teardown below. |
 
@@ -36,35 +36,47 @@ Every stack command calls `record_activity` before it acts (errors ignored). `st
 
 ### Stack state
 
-`context::observe` decides a stack's state: `liveness` says `crashed` (the supervisor never does); otherwise `Client::status` gives `starting`, `running`, `degraded` or `stopping`. A stack whose lock is held but whose socket doesn't answer is re-checked for up to 500 ms, which covers both a supervisor that is still starting and the fork window after one died (see [stako-state](stako-state.md)); after that it is shown as `starting`.
+`context::observe` decides a stack's state: `liveness` says `crashed` (the supervisor never does); otherwise `Client::status` gives `starting`, `running`, `degraded` or `stopping`. A stack whose lock is held but whose socket doesn't answer is re-checked for up to 500 ms, which covers both a supervisor that is still starting and the fork window after one died (see [stako-state](stako-state.md)); after that it is shown as `starting`. Whenever the state isn't from the supervisor's own answer (not listening yet, a timeout, another protocol version), `StackInfo.note` says why, and `status` prints it.
 
 ### Teardown (`down`, `prune`, `run`, an interrupted `up`)
 
 `teardown::remove`:
 
 1. If `try_lock_supervisor` succeeds, the stack is crashed: go to step 3.
-2. Otherwise connect and send `shutdown`, with a timeout of every service's stop timeout plus `COMMAND_STOP_GRACE`, plus 10 s. Then wait up to 10 s for the lock. A supervisor that doesn't answer or doesn't exit is killed with `SIGKILL` (its pid comes from `status`, or from `up`'s child), and the lock is awaited again. A supervisor that holds its lock but never listens is waited on for 5 s.
+2. Otherwise connect, ask for `status` to learn the supervisor's pid, and send `shutdown`, with a timeout of every service's stop timeout plus `COMMAND_STOP_GRACE`, plus 10 s. Then wait up to 10 s for the lock.
+   - The supervisor's pid is kept as a `SupervisorPid`: the pid plus its start time from `process_info`. It is only ever signalled after checking the start time again, so a reused pid is never hit. It comes from `status`, from `up`'s or `run`'s own child, or, failing both, from `ps`, looking for `__supervise <id>`.
+   - A supervisor that speaks another protocol version (`ClientError::VersionMismatch`) gets `SIGTERM`, with a message saying so; a supervisor that holds its lock but doesn't listen within 5 s also gets `SIGTERM`. Either way the lock is then awaited.
+   - A supervisor that doesn't exit within 10 s gets `SIGKILL`, and the lock is awaited 5 s more.
 3. Holding the lock: `stop_leftover_processes` with the largest `stop.timeout` from `resolved.json` (10 s without it). If any process group couldn't be stopped, the stack is kept and the error says so.
 4. `remove_compose_project`. If it fails, the stack is kept and the error says so, so a later `down` or `prune` retries and volumes are never forgotten.
-5. `remove_stack`, then the lock is dropped.
+5. The socket file is removed (a supervisor that was killed leaves it behind), then `remove_stack`, then the lock is dropped.
 
-`prune` on a crashed stack polls `try_lock_supervisor` for up to 500 ms first, for the same fork window.
+If the stack disappears from the registry while this runs, another stako removed it: `Removal::already_removed` says so, `down` exits with 3, and `prune` reports it as removed. `prune` on a crashed stack polls `try_lock_supervisor` for up to 500 ms first, for the same fork window; if the lock stays taken, another stako is cleaning it up, and `prune` skips it without failing.
 
 ### `up` and `run` around the supervisor
 
-The supervisor is spawned before the CLI starts any thread, so no other thread can fork while the lock descriptor is open. `signals::install` sets `SIGINT`, `SIGTERM` and `SIGHUP` handlers right before `create_stack`; they only write the signal and its sender's pid to a non-blocking pipe. After the spawn, a thread reads that pipe:
+Until `create_stack`, nothing is installed, so a signal has its default action and leaves nothing behind. Then:
 
-- while the stack is starting (`launch::Phase::Starting`), a signal removes the stack and exits with `128 + signal`. The main thread, seeing the phase is `Interrupted`, parks instead of racing the exit;
-- in `run`, while the command runs, a signal is forwarded to the command, but only if another process sent it (`si_pid > 0`). A terminal's Ctrl-C already reaches the command, which is in the same process group, so forwarding it again would deliver it twice;
-- during `run`'s teardown, signals are ignored with a note, so the stack is still removed.
+1. `signals::block` blocks `SIGINT`, `SIGTERM` and `SIGHUP` on the main thread, the only thread, right before `create_stack`. A signal from here on waits.
+2. `create_stack`, then `spawn_supervisor`. The supervisor's command restores the original signal mask in `pre_exec` (Rust's `Command` keeps the parent's mask), and is spawned before the CLI starts any thread, so no other thread can fork while the lock descriptor is open. If anything fails, the stack is removed with the lock still held, and dropping the block then delivers a waiting signal with its default action.
+3. `launch::remove_on_interrupt` installs the handlers (`signals::install`, which leaves a signal alone if it was ignored when stako started, as under `nohup`), which only write the signal number to a non-blocking pipe, then starts the thread that reads it, then unblocks. The pipe's descriptors are moved to 10 or above, clear of the descriptors 3 and 4 that `spawn_supervisor` hands over, although they are created after the spawn anyway. If the handlers can't be installed, the stack is removed and `up` fails.
+4. The thread acts on each signal by the phase in `launch::PhaseGuard`:
+   - `Starting`: remove the stack and exit with `128 + signal`. The main thread, seeing the phase is `Interrupted`, parks instead of racing the exit.
+   - `up` after that: the signal is remembered, and `up` finishes printing and exits with `128 + signal`.
+   - `run`, while the command runs (`Running`): `SIGTERM` is forwarded to the command; `SIGINT` and `SIGHUP` aren't, because the command shares `run`'s process group and gets them from the terminal or a group kill itself. The command's pid sits in a mutex with a list of signals that came before it started; those are sent as soon as it starts. `run` waits for it with `waitid(WEXITED | WNOWAIT)`, clears the pid under the mutex, and only then reaps it, so its pid is never signalled after it could have been reused.
+   - `run`'s teardown (`Removing`): signals are ignored with a note, so the stack is still removed. Between the command's exit and the teardown, and with `--keep`, they are ignored silently.
 
-If anything fails after `create_stack` and before the spawn, the stack is removed with the lock still held.
+Every process `run` and `exec` start drops inherited `STAKO_STACK`, `STAKO_STACK_ID` and `STAKO_STACK_DIR`, and in a stack that uses Compose every inherited `COMPOSE_*` variable, before the stack's environment is applied (`environment.rs`).
 
 Until builds land (W6), `up` passes each service's source `artifact` path, from `Manifest::builds`, as its pinned artifact.
 
 ### `logs`
 
-Each line on disk starts with a 24-character timestamp, so merging is a stable sort on it and `--since` is a string comparison with the cutoff formatted the same way. `--tail N` (200 by default) keeps at most N lines per service while reading, then the last N of the merge. With `-f`, the CLI subscribes with `follow_logs` before reading the files, then skips streamed lines it already printed: per service, lines older than the last printed timestamp, and lines at that timestamp that were printed. A crashed stack's logs are still printed, followed by an error saying there is nothing to follow.
+Each line on disk starts with a 24-character timestamp (`YYYY-MM-DDTHH:MM:SS.mmmZ`, checked character by character), so merging is a stable sort on it and `--since` is a string comparison with the cutoff formatted the same way. `--since` takes a duration, or an RFC 3339 time with `Z` or a numeric offset, converted to UTC.
+
+Each service's files are opened newest first (the current file, then `.1`, `.2`, …), skipping a file already opened under another name by device and inode, and the current file is opened once more at the end in case it rotated meanwhile. A rotation while opening therefore never skips a file. The open files are then read backwards from the end in 64 KiB chunks, newest line first, until `--tail N` lines (200 by default) or a line older than `--since` is reached, so a tail of a large log reads only its end. A line without a timestamp takes the time of the line before it. The merge then keeps the last N lines overall.
+
+With `-f`, the CLI subscribes with `follow_logs` before reading the files, and a thread drains the subscription into a channel while the files are read and printed, so the supervisor never sees a full socket. Streamed lines are then skipped if they were already read from disk: per service, lines older than the last line read from disk, and lines at that timestamp that were read. That record is taken per service before the merge keeps the last N, so a line that the merge dropped isn't printed again later. Streamed lines older than `--since` are skipped too. A crashed stack's logs are still printed, followed by an error saying there is nothing to follow.
 
 ## Output
 
@@ -74,17 +86,17 @@ Results go to stdout, progress and errors to stderr. Every `--json` output is on
 |---|---|
 | `up --json` | `UpOutput`: `name`, `id`, `owner`, `labels`, `state`, `ports`, `env`, `services`, `dir`, and `failure` (`service`, `message`, `log`) when it failed. Printed on failure too. |
 | `ls --json` | `StackList { stacks: [StackInfo] }` |
-| `status --json` | `StackInfo`: registry fields, `state`, `last_activity`, `supervisor_pid`, `services` |
+| `status --json` | `StackInfo`: registry fields, `state`, `last_activity`, `supervisor_pid`, `services`, and `note` when the state isn't the supervisor's own answer |
 | `env --json` | an object of variable → value |
 | `logs --json` | one `LogOutput` (`service`, `time`, `line`) per line |
 | `start`, `stop`, `restart --json` | `ServicesOutput { stack, services }` |
 | `down --json` | `RemovedOutput { removed }` |
-| `prune --json` | `PruneOutput { dry_run, stacks }`, each with `reason`, `removed`, `error`, `leftover_processes` |
+| `prune --json` | `PruneOutput { dry_run, stacks }`, each with `reason` (`RemovalReason`: `down`, `crashed` or `idle`), `removed`, `error`, `leftover_processes` |
 | `validate --json` | `ValidateOutput`: `valid`, `path`, `problems`, `profiles`, `example`, `warnings` |
 
-`env` prints `export NAME='value'` lines: every value is single-quoted, with `'` written as `'\''`, which every POSIX shell reads back exactly.
+`env` prints `export NAME='value'` lines: every value is single-quoted, with `'` written as `'\''`, which every POSIX shell reads back exactly. A name that isn't a shell variable name, or a value with a NUL byte, can only come from a damaged `resolved.json`; `env` and `exec` refuse it.
 
-A closed stdout (`stako ls | head`) ends the command quietly.
+A closed stdout (`stako ls | head`) ends the command quietly with the exit code it would have had otherwise: `output::emit` returns a silent error with exit 0, and a command that is already failing (`up --json`, `validate --json`, `prune --json`) ignores it and still exits 1.
 
 ## Exit codes
 
@@ -95,7 +107,7 @@ A closed stdout (`stako ls | head`) ends the command quietly.
 | 2 | Usage: bad arguments, no stack given, or the wrong word order. |
 | 3 | No such stack. |
 | 4 | The stack belongs to someone else; pass `--force`. |
-| 125 | `run`: stako itself failed, for example the stack didn't start. `exec`: the stack's environment couldn't be read. |
+| 125 | `run` and `exec`: stako itself failed, for example the stack didn't start, the registry couldn't be read, or the stack's environment couldn't be read. Usage errors stay 2, a missing stack 3, and another owner's stack 4. `run` also exits with 125 when its command succeeded but the stack couldn't be removed. |
 | 126, 127 | `run` and `exec`: the command couldn't be run, or wasn't found. |
 
 `run` otherwise exits with its command's code, or `128 + signal` if a signal ended it. `exec` has the command's exit code because it becomes the command.
@@ -109,8 +121,9 @@ A closed stdout (`stako ls | head`) ends the command quietly.
 | `context.rs` | `Ctx` (paths and owner), finding the target stack, the owner check, observing a stack's state. |
 | `owner.rs` | `$STAKO_OWNER` or the OS user (`getpwuid_r`), labels and `purpose`. |
 | `launch.rs` | Creating a stack and starting its supervisor, startup progress and failure output, the start phase shared with the signal thread. |
-| `teardown.rs` | Removing a stack, live or crashed. |
-| `signals.rs` | The handlers and the pipe that carries signals to a thread. |
+| `teardown.rs` | Removing a stack, live or crashed, and `SupervisorPid`. |
+| `signals.rs` | Blocking signals around the lease, the handlers, and the pipe that carries signals to a thread. |
+| `environment.rs` | The variables removed from `exec`, `run` and the supervisor, and the check on a stack's environment. |
 | `logread.rs` | Reading log files: tails, merging, `--since`. |
 | `format.rs` | Shell quoting, short durations, tables. |
 | `output.rs` | The `--json` types and writing to stdout. |
@@ -118,4 +131,4 @@ A closed stdout (`stako ls | head`) ends the command quietly.
 
 ## Tests
 
-`tests/e2e/` runs the real binary (`CARGO_BIN_EXE_stako`) against small manifests of `sh -c`, `sleep` and an HTTP listener. The listener is the test binary itself: the `listener_harness` test serves HTTP on `$STAKO_TEST_LISTEN` and does nothing without it. Each `Fixture` has its own `STAKO_HOME`, and its own port pool through `STAKO_CONFIG`, so tests running in parallel never lease the same block; the HTTP test has a pool of its own, because a listener stopped with connections open leaves its port in `TIME_WAIT` for a while, which makes the next lease skip that block. Every spawned process is killed on drop, and dropping a fixture kills every stack's supervisor, stops its leftover processes and removes its socket directory.
+`tests/e2e/` runs the real binary (`CARGO_BIN_EXE_stako`) against small manifests of `sh -c`, `sleep` and an HTTP listener. The listener is the test binary itself: the `listener_harness` test serves HTTP on `$STAKO_TEST_LISTEN` and does nothing without it. Each `Fixture` has its own `STAKO_HOME`, and its own port pool through `STAKO_CONFIG`: one of 25 slots of 500 ports from 20000, below Linux's ephemeral range, claimed with a `flock` on a file under `CARGO_TARGET_TMPDIR` and held until the fixture drops. Tests in one run, and several runs of the suite at once, therefore never lease the same block. Each stako the tests start has `SIGINT`, `SIGTERM` and `SIGHUP` reset to their default action, because a shell running the suite in the background starts it with `SIGINT` ignored, and stako keeps ignored signals ignored. The listener lets the client close each connection first, so `TIME_WAIT` lands on the client's ephemeral port and never on a pool port that a later fixture reuses. Every spawned process is killed on drop, and dropping a fixture kills every stack's supervisor, stops its leftover processes and removes its socket directory.

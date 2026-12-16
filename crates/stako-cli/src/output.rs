@@ -6,7 +6,7 @@ use stako_manifest::{Problem, ResolvedStack};
 use stako_state::{LeasedPort, StackState};
 use stako_supervisor::{LogLine, ServiceStatus};
 
-use crate::error::Result;
+use crate::error::{CliError, Exit, Result};
 
 /// One stack, as `stako ls --json` and `stako <stack> status --json` print it.
 #[derive(Debug, Clone, PartialEq, Eq, Arri)]
@@ -45,6 +45,8 @@ pub struct StackInfo {
     pub supervisor_pid: Option<u32>,
     /// Each service's state. Empty when the supervisor isn't running.
     pub services: Vec<ServiceStatus>,
+    /// Why the state or services may be incomplete, such as a supervisor that didn't answer.
+    pub note: Option<String>,
 }
 
 /// The output of `stako ls --json`.
@@ -115,14 +117,26 @@ pub struct RemovedStack {
     pub name: String,
     /// Who started it.
     pub owner: String,
-    /// Why it was chosen: `down`, `crashed` or `idle`.
-    pub reason: String,
+    /// Why it was chosen.
+    pub reason: RemovalReason,
     /// Whether it was removed. False with `--dry-run`, or when removing it failed.
     pub removed: bool,
     /// Why removing it failed, if it did.
     pub error: Option<String>,
     /// Process groups that were still running and had to be stopped.
     pub leftover_processes: u32,
+}
+
+/// Why a stack was chosen for removal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Arri)]
+#[arri(rename_all = "lowercase")]
+pub enum RemovalReason {
+    /// `stako <stack> down` was run.
+    Down,
+    /// Its supervisor was no longer running.
+    Crashed,
+    /// It was idle for longer than `prune --idle`.
+    Idle,
 }
 
 /// The output of `stako prune --json`.
@@ -188,20 +202,19 @@ impl From<LogLine> for LogOutput {
 pub fn print_json<T: Encode>(value: &T) -> Result<()> {
     let mut text = arri::json::to_string(value)?;
     text.push('\n');
-    emit(&text);
-    Ok(())
+    emit(&text)
 }
 
-pub fn emit(text: &str) {
+pub fn emit(text: &str) -> Result<()> {
     let mut stdout = std::io::stdout().lock();
     let written = stdout
         .write_all(text.as_bytes())
         .and_then(|()| stdout.flush());
-    if let Err(error) = written {
-        if error.kind() == std::io::ErrorKind::BrokenPipe {
-            std::process::exit(0);
+    match written {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+            Err(CliError::silent(Exit::Success))
         }
-        eprintln!("stako: writing to stdout: {error}");
-        std::process::exit(1);
+        Err(error) => Err(CliError::failed(format!("writing to stdout: {error}"))),
     }
 }

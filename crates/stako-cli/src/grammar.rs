@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 
-use crate::cli::{GLOBAL_COMMANDS, STACK_COMMANDS, SUPERVISE_COMMAND};
+use crate::cli::{Cli, GLOBAL_COMMANDS, STACK_COMMANDS, SUPERVISE_COMMAND};
 use crate::error::{CliError, Result};
 
 const NO_POSITIONAL: &[&str] = &["status", "env", "down"];
@@ -73,21 +73,61 @@ pub fn split(args: Vec<OsString>, names: &impl Names) -> Result<Split> {
     })
 }
 
+fn value_flags(command: &str) -> Vec<String> {
+    let cli = <Cli as clap::CommandFactory>::command();
+    let Some(subcommand) = cli.find_subcommand(command) else {
+        return Vec::new();
+    };
+    subcommand
+        .get_arguments()
+        .filter(|arg| !arg.is_positional() && arg.get_action().takes_values())
+        .flat_map(|arg| {
+            let long = arg.get_long().map(|long| format!("--{long}"));
+            let short = arg.get_short().map(|short| format!("-{short}"));
+            long.into_iter().chain(short)
+        })
+        .collect()
+}
+
+fn first_positional(command: &str, args: &[OsString]) -> Option<usize> {
+    let takes_value = value_flags(command);
+    let mut index = 1;
+    while let Some(arg) = args.get(index) {
+        let arg = arg.to_string_lossy();
+        if arg == "--" {
+            return None;
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            return Some(index);
+        }
+        index += if takes_value.iter().any(|flag| *flag == arg) {
+            2
+        } else {
+            1
+        };
+    }
+    None
+}
+
 fn check_order(command: &str, args: &[OsString], names: &impl Names) -> Result<()> {
-    let Some(second) = args.get(1).map(|arg| arg.to_string_lossy().into_owned()) else {
+    let Some(index) = first_positional(command, args) else {
         return Ok(());
     };
-    if second.starts_with('-') {
-        return Ok(());
-    }
-    let named_stack = names.is_stack(&second) && !names.is_service_of_current_stack(&second);
+    let word = args[index].to_string_lossy().into_owned();
+    let named_stack = names.is_stack(&word) && !names.is_service_of_current_stack(&word);
     if named_stack || NO_POSITIONAL.contains(&command) {
-        let mut corrected = vec![OsString::from(second.clone()), OsString::from(command)];
-        corrected.extend(args[2..].iter().cloned());
+        let mut corrected = vec![args[index].clone(), OsString::from(command)];
+        corrected.extend(
+            args[1..]
+                .iter()
+                .enumerate()
+                .filter(|(position, _)| position + 1 != index)
+                .map(|(_, arg)| arg.clone()),
+        );
         let lead = if named_stack {
-            format!("`{second}` is a stack, and the stack name goes first")
+            format!("`{word}` is a stack, and the stack name goes first")
         } else {
-            format!("`stako {command}` takes no `{second}`; if it is a stack, the name goes first")
+            format!("`stako {command}` takes no `{word}`; if it is a stack, the name goes first")
         };
         return Err(CliError::usage(format!(
             "{lead}: run `stako {}`",
@@ -145,6 +185,22 @@ mod tests {
             error.message
         );
         assert_eq!(split_ok("logs api").stack, None);
+    }
+
+    #[test]
+    fn the_hint_looks_past_options() {
+        for (wrong, right) in [
+            ("logs -f my-stack", "stako my-stack logs -f"),
+            ("logs --tail 5 my-stack", "stako my-stack logs --tail 5"),
+            ("down --force my-stack", "stako my-stack down --force"),
+            ("status --json other", "stako other status --json"),
+        ] {
+            let error = split(words(wrong), &Fixed).unwrap_err();
+            assert!(error.message.contains(right), "{wrong}: {}", error.message);
+        }
+        assert_eq!(split_ok("logs --tail 5 api").stack, None);
+        assert_eq!(split_ok("logs --since 5m").stack, None);
+        assert_eq!(split_ok("exec -- my-stack").stack, None);
     }
 
     #[test]

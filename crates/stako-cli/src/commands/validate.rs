@@ -20,7 +20,7 @@ pub fn validate(ctx: &Ctx, args: ValidateArgs) -> Result<Exit> {
         Ok(manifest) => manifest,
         Err(LoadError::Invalid { file, problems }) => {
             if args.json {
-                print_json(&ValidateOutput {
+                let _ = print_json(&ValidateOutput {
                     valid: false,
                     path: file.to_string_lossy().into_owned(),
                     manifest: None,
@@ -28,7 +28,7 @@ pub fn validate(ctx: &Ctx, args: ValidateArgs) -> Result<Exit> {
                     profiles: Vec::new(),
                     example: None,
                     warnings: Vec::new(),
-                })?;
+                });
                 return Err(CliError::silent(Exit::Failure));
             }
             return Err(LoadError::Invalid { file, problems }.into());
@@ -91,7 +91,7 @@ pub fn validate(ctx: &Ctx, args: ValidateArgs) -> Result<Exit> {
     for warning in &warnings {
         eprintln!("stako: warning: {warning}");
     }
-    emit(&render(&manifest, &path_text, &profiles, &example));
+    emit(&render(&manifest, &path_text, &profiles, &example))?;
     Ok(Exit::Success)
 }
 

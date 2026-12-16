@@ -1,4 +1,6 @@
 use std::fmt::Write as _;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 use stako_state::{StackEntry, StackState};
 use stako_supervisor::ServiceStatus;
@@ -19,18 +21,14 @@ pub fn up(ctx: &Ctx, args: UpArgs) -> Result<Exit> {
         default_ports: args.default_ports,
         start: args.start.clone(),
     };
-    let prepared = prepare(&options)?;
-    let signals = signals::install()?;
+    let prepared = prepare(&ctx.paths, &options)?;
     let mut launched = launch(ctx, &options, prepared)?;
     let guard = PhaseGuard::new();
-    remove_on_interrupt(
-        signals,
-        ctx.paths.clone(),
-        launched.entry.clone(),
-        launched.process.child.id(),
-        guard.clone(),
-        |received| std::process::exit(i32::from(signals::exit_code_for(received.signal))),
-    )?;
+    let late_signal = Arc::new(AtomicI32::new(0));
+    let recorded = late_signal.clone();
+    remove_on_interrupt(&mut launched, &ctx.paths, &guard, move |signal| {
+        let _ = recorded.compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst);
+    })?;
     eprintln!(
         "Starting stack {} ({} services)",
         launched.entry.name,
@@ -50,19 +48,27 @@ pub fn up(ctx: &Ctx, args: UpArgs) -> Result<Exit> {
         .as_ref()
         .err()
         .map(|error| start_failure(&ctx.paths, &launched.entry, error));
-    if args.json {
+    let printed = if args.json {
         print_json(&up_output(
             ctx,
             &launched,
             observed.state,
             services,
             failure.clone(),
-        ))?;
+        ))
     } else if failure.is_none() {
-        emit(&summary(&launched.entry, &services));
-    }
+        emit(&summary(&launched.entry, &services))
+    } else {
+        Ok(())
+    };
     match failure {
-        None => Ok(Exit::Success),
+        None => {
+            printed?;
+            match late_signal.load(Ordering::SeqCst) {
+                0 => Ok(Exit::Success),
+                signal => Ok(Exit::Code(signals::exit_code_for(signal))),
+            }
+        }
         Some(failure) => {
             print_failure(&launched.entry, &failure);
             eprintln!(

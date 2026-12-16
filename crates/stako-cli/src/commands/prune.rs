@@ -1,13 +1,13 @@
 use std::time::{Duration, SystemTime};
 
-use stako_state::{StackEntry, StackState};
+use stako_state::{Liveness, StackEntry, liveness};
 
 use crate::cli::PruneArgs;
-use crate::context::{Ctx, last_activity, observe};
-use crate::error::{CliError, Exit, Result};
+use crate::context::{Ctx, last_activity};
+use crate::error::{Exit, Result};
 use crate::format::short_duration;
-use crate::output::{PruneOutput, RemovedStack, emit, print_json};
-use crate::teardown::{self, poll_lock};
+use crate::output::{PruneOutput, RemovalReason, RemovedStack, emit, print_json};
+use crate::teardown::{self, Removal, poll_lock};
 
 const CRASH_SETTLE: Duration = Duration::from_millis(500);
 
@@ -17,10 +17,10 @@ enum Reason {
 }
 
 impl Reason {
-    fn label(&self) -> &'static str {
+    fn kind(&self) -> RemovalReason {
         match self {
-            Reason::Crashed => "crashed",
-            Reason::Idle(_) => "idle",
+            Reason::Crashed => RemovalReason::Crashed,
+            Reason::Idle(_) => RemovalReason::Idle,
         }
     }
 
@@ -44,21 +44,29 @@ pub fn prune(ctx: &Ctx, args: PruneArgs) -> Result<Exit> {
     let mut results = Vec::new();
     let mut failed = false;
     for entry in entries {
-        let Some(reason) = reason(ctx, entry, args.idle, now) else {
-            continue;
+        let reason = match reason(ctx, entry, args.idle, now) {
+            Ok(Some(reason)) => reason,
+            Ok(None) => continue,
+            Err(error) => {
+                failed = true;
+                if !args.json {
+                    eprintln!("stako: could not check {}: {error}", entry.name);
+                }
+                continue;
+            }
         };
         let mut result = RemovedStack {
             id: entry.id.clone(),
             name: entry.name.clone(),
             owner: entry.owner.clone(),
-            reason: reason.label().to_owned(),
+            reason: reason.kind(),
             removed: false,
             error: None,
             leftover_processes: 0,
         };
         if args.dry_run {
             if !args.json {
-                emit(&format!(
+                let _ = emit(&format!(
                     "Would remove {} ({}, owner {})\n",
                     entry.name,
                     reason.describe(),
@@ -68,18 +76,8 @@ pub fn prune(ctx: &Ctx, args: PruneArgs) -> Result<Exit> {
             results.push(result);
             continue;
         }
-        let removal = match reason {
-            Reason::Crashed => match poll_lock(&ctx.paths, &entry.id, CRASH_SETTLE) {
-                Ok(Some(lock)) => teardown::remove_crashed(&ctx.paths, entry, lock),
-                Ok(None) => Err(CliError::failed(
-                    "its supervisor started running again; left alone",
-                )),
-                Err(error) => Err(error),
-            },
-            Reason::Idle(_) => teardown::remove(&ctx.paths, entry, None),
-        };
-        match removal {
-            Ok(removal) => {
+        match remove(ctx, entry, &reason) {
+            Ok(Outcome::Removed(removal)) => {
                 result.removed = true;
                 result.leftover_processes = removal.leftover_processes;
                 if !args.json {
@@ -88,12 +86,24 @@ pub fn prune(ctx: &Ctx, args: PruneArgs) -> Result<Exit> {
                         1 => ", stopped 1 leftover process group".to_owned(),
                         count => format!(", stopped {count} leftover process groups"),
                     };
-                    emit(&format!(
-                        "Removed {} ({}{leftovers})\n",
+                    let by_another = if removal.already_removed {
+                        ", by another stako"
+                    } else {
+                        ""
+                    };
+                    let _ = emit(&format!(
+                        "Removed {} ({}{leftovers}{by_another})\n",
                         entry.name,
                         reason.describe()
                     ));
                 }
+            }
+            Ok(Outcome::Busy) => {
+                let message = "another stako is removing it".to_owned();
+                if !args.json {
+                    eprintln!("stako: skipped {}: {message}", entry.name);
+                }
+                result.error = Some(message);
             }
             Err(error) => {
                 failed = true;
@@ -106,11 +116,11 @@ pub fn prune(ctx: &Ctx, args: PruneArgs) -> Result<Exit> {
         results.push(result);
     }
     if args.json {
-        print_json(&PruneOutput {
+        let _ = print_json(&PruneOutput {
             dry_run: args.dry_run,
             stacks: results,
-        })?;
-    } else if results.is_empty() {
+        });
+    } else if results.is_empty() && !failed {
         let scope = if args.all_owners {
             "No stacks"
         } else {
@@ -126,17 +136,50 @@ pub fn prune(ctx: &Ctx, args: PruneArgs) -> Result<Exit> {
     Ok(if failed { Exit::Failure } else { Exit::Success })
 }
 
+enum Outcome {
+    Removed(Removal),
+    Busy,
+}
+
+fn remove(ctx: &Ctx, entry: &StackEntry, reason: &Reason) -> Result<Outcome> {
+    let gone = || -> Result<bool> { Ok(ctx.registry()?.by_id(&entry.id).is_none()) };
+    let already_removed = Removal {
+        already_removed: true,
+        ..Removal::default()
+    };
+    let removal = match reason {
+        Reason::Crashed => match poll_lock(&ctx.paths, &entry.id, CRASH_SETTLE) {
+            Ok(Some(lock)) => teardown::remove_crashed(&ctx.paths, entry, lock),
+            Ok(None) => return Ok(Outcome::Busy),
+            Err(error) => Err(error),
+        },
+        Reason::Idle(_) => teardown::remove(&ctx.paths, entry, None),
+    };
+    match removal {
+        Ok(removal) => Ok(Outcome::Removed(removal)),
+        Err(_) if gone()? => Ok(Outcome::Removed(already_removed)),
+        Err(error) => Err(error),
+    }
+}
+
 fn reason(
     ctx: &Ctx,
     entry: &StackEntry,
     idle: Option<Duration>,
     now: SystemTime,
-) -> Option<Reason> {
-    if observe(&ctx.paths, entry).state == StackState::Crashed {
-        return Some(Reason::Crashed);
+) -> Result<Option<Reason>> {
+    match liveness(&ctx.paths, &entry.id) {
+        Ok(Liveness::Crashed) => return Ok(Some(Reason::Crashed)),
+        Ok(Liveness::Alive) => {}
+        Err(stako_state::Error::StackNotFound(_)) => return Ok(None),
+        Err(error) => return Err(error.into()),
     }
-    let idle_limit = idle?;
-    let last = last_activity(&ctx.paths, entry)?;
+    let Some(idle_limit) = idle else {
+        return Ok(None);
+    };
+    let Some(last) = last_activity(&ctx.paths, entry) else {
+        return Ok(None);
+    };
     let idle_for = now.duration_since(last).unwrap_or_default();
-    (idle_for > idle_limit).then_some(Reason::Idle(idle_for))
+    Ok((idle_for > idle_limit).then_some(Reason::Idle(idle_for)))
 }

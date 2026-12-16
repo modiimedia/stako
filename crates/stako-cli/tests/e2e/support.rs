@@ -2,6 +2,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -18,10 +19,45 @@ pub const OWNER: &str = "tester";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 const POOL_SIZE: u16 = 500;
 const POOL_BASE: u16 = 20000;
-const POOL_END: u16 = 31500;
-pub const HTTP_POOL: (u16, u16) = (31500, 32699);
+const POOL_SLOTS: u16 = 25;
+const POOL_WAIT: Duration = Duration::from_secs(300);
 
 static NEXT_POOL: AtomicU16 = AtomicU16::new(0);
+
+pub struct PoolSlot {
+    _lock: fs::File,
+    pub range: (u16, u16),
+}
+
+pub fn claim_pool() -> PoolSlot {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("stako-e2e-pools");
+    fs::create_dir_all(&dir).expect("the pool lock directory");
+    let offset = NEXT_POOL.fetch_add(1, Ordering::SeqCst) + (std::process::id() % 997) as u16;
+    let deadline = Instant::now() + POOL_WAIT;
+    loop {
+        for step in 0..POOL_SLOTS {
+            let slot = (offset + step) % POOL_SLOTS;
+            let lock = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(dir.join(format!("{slot}.lock")))
+                .expect("a pool lock file");
+            if lock.try_lock().is_ok() {
+                let start = POOL_BASE + slot * POOL_SIZE;
+                return PoolSlot {
+                    _lock: lock,
+                    range: (start, start + POOL_SIZE - 1),
+                };
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no test port pool came free within {POOL_WAIT:?}"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+}
 
 pub fn run_listener_harness() {
     let Ok(port) = std::env::var(LISTEN_ENV) else {
@@ -167,6 +203,7 @@ fn read_in_background(source: Option<impl Read + Send + 'static>) -> mpsc::Recei
 
 pub struct Fixture {
     _dir: tempfile::TempDir,
+    _pool: PoolSlot,
     pub home: PathBuf,
     pub work: PathBuf,
     pub config: PathBuf,
@@ -175,16 +212,8 @@ pub struct Fixture {
 
 impl Fixture {
     pub fn new(manifest: &str) -> Fixture {
-        let index = NEXT_POOL.fetch_add(1, Ordering::SeqCst);
-        let start = POOL_BASE + index * POOL_SIZE;
-        assert!(
-            start + POOL_SIZE <= POOL_END,
-            "too many fixtures for the test port pools; shrink POOL_SIZE"
-        );
-        Fixture::with_pool(manifest, (start, start + POOL_SIZE - 1))
-    }
-
-    pub fn with_pool(manifest: &str, pool: (u16, u16)) -> Fixture {
+        let slot = claim_pool();
+        let pool = slot.range;
         let dir = tempfile::tempdir().expect("a temporary directory");
         let home = dir.path().join("home");
         let work = dir.path().join("work");
@@ -199,6 +228,7 @@ impl Fixture {
         let paths = Paths::for_root(&home).expect("paths");
         Fixture {
             _dir: dir,
+            _pool: slot,
             home,
             work,
             config,
@@ -222,6 +252,14 @@ impl Fixture {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        unsafe {
+            command.pre_exec(|| {
+                for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                    libc::signal(signal, libc::SIG_DFL);
+                }
+                Ok(())
+            });
+        }
         command
     }
 
@@ -263,6 +301,15 @@ impl Fixture {
 
     pub fn entry(&self, name: &str) -> Option<StackEntry> {
         self.registry().by_name(name).cloned()
+    }
+
+    pub fn wait_until_crashed(&self, id: &str) {
+        assert!(
+            eventually(Duration::from_secs(10), || {
+                stako_state::is_crashed(&self.paths, id).unwrap_or(false)
+            }),
+            "stack {id} still looks alive"
+        );
     }
 
     pub fn supervisor_pid(&self, id: &str) -> Option<i32> {

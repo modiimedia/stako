@@ -1,12 +1,13 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::time::Duration;
 
 use stako_cli::output::{PruneOutput, StackInfo, UpOutput};
 use stako_state::{ProcessRecords, StackState};
 
 use crate::SIMPLE;
-use crate::support::{Fixture, HTTP_POOL, eventually, listener_command, process_exists};
+use crate::support::{Fixture, eventually, listener_command, process_exists};
 
 fn http_get(port: u16) -> String {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the service listens");
@@ -43,7 +44,7 @@ services:
 "#,
         listener_command()
     );
-    let fixture = Fixture::with_pool(&manifest, HTTP_POOL);
+    let fixture = Fixture::new(&manifest);
     let first = fixture.up(&["--name", "first"]);
     let second = fixture.up(&["--name", "second"]);
     let first_port = first.ports[0].port;
@@ -160,6 +161,7 @@ fn down_cleans_up_a_crashed_stack() {
     unsafe {
         libc::kill(supervisor, libc::SIGKILL);
     }
+    fixture.wait_until_crashed(&up.id);
     fixture.stako(&["crashy", "down"]).ok();
     assert!(fixture.entry("crashy").is_none());
     assert!(eventually(Duration::from_secs(5), || {
@@ -180,6 +182,7 @@ fn prune_keeps_to_its_owner_and_idle_rules() {
         unsafe {
             libc::kill(pid, libc::SIGKILL);
         }
+        fixture.wait_until_crashed(id);
     }
     let pruned: PruneOutput = fixture.stako(&["prune", "--json"]).json();
     let names: Vec<&str> = pruned
@@ -199,7 +202,7 @@ fn prune_keeps_to_its_owner_and_idle_rules() {
     stako_state::record_activity_at(
         &fixture.paths,
         &entry.id,
-        std::time::SystemTime::now() - Duration::from_secs(7200),
+        std::time::SystemTime::now() - Duration::from_secs(7500),
     )
     .unwrap();
     let kept: PruneOutput = fixture.stako(&["prune", "--json", "--idle", "3h"]).json();
@@ -238,4 +241,110 @@ services:
     assert_eq!(output.code(), 130, "{output:#?}");
     assert!(output.stderr.contains("interrupted"), "{}", output.stderr);
     assert!(fixture.entry("slow").is_none());
+}
+
+#[test]
+fn an_up_interrupted_at_any_moment_leaves_no_stack() {
+    let manifest = r#"version: 1
+name: slow
+services:
+  slow:
+    run: ["sleep", "300"]
+    health: { log: "never printed", timeout: 60s }
+"#;
+    let fixture = Fixture::new(manifest);
+    for (round, delay) in [0u64, 2, 5, 10, 20, 35, 50, 80, 120, 200]
+        .into_iter()
+        .enumerate()
+    {
+        let signal = if round % 2 == 0 {
+            libc::SIGINT
+        } else {
+            libc::SIGTERM
+        };
+        let up = fixture.spawn(fixture.command(&["up"]));
+        std::thread::sleep(Duration::from_millis(delay));
+        unsafe {
+            libc::kill(up.pid(), signal);
+        }
+        let output = up.wait_with_timeout(Duration::from_secs(30));
+        let by_signal = output.status.signal() == Some(signal);
+        assert!(
+            by_signal || output.code() == 128 + signal,
+            "round {round}: {output:#?}"
+        );
+        let stacks = fixture.registry().stacks;
+        assert!(
+            stacks.is_empty(),
+            "round {round} left {stacks:#?}\n{output:#?}"
+        );
+    }
+    let stacks_dir = fixture.paths.stacks_dir();
+    let left: Vec<_> = std::fs::read_dir(&stacks_dir)
+        .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+        .unwrap_or_default();
+    assert!(left.is_empty(), "{left:#?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_supervisor_and_services_get_signals_unblocked() {
+    let fixture = Fixture::new(SIMPLE);
+    let up = fixture.up(&["--name", "masks"]);
+    let supervisor = fixture.supervisor_pid(&up.id).expect("a supervisor");
+    let mut pids = vec![supervisor];
+    pids.extend(
+        ProcessRecords::load(&fixture.paths, &up.id)
+            .unwrap()
+            .processes
+            .iter()
+            .map(|record| record.leader_pid),
+    );
+    for pid in pids {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        let blocked = status
+            .lines()
+            .find_map(|line| line.strip_prefix("SigBlk:"))
+            .unwrap()
+            .trim();
+        assert_eq!(u64::from_str_radix(blocked, 16).unwrap(), 0, "pid {pid}");
+    }
+}
+
+#[test]
+fn an_ignored_signal_stays_ignored() {
+    let manifest = r#"version: 1
+name: slow
+services:
+  slow:
+    run: ["sleep", "300"]
+    health: { log: "never printed", timeout: 60s }
+"#;
+    let fixture = Fixture::new(manifest);
+    let mut command = fixture.command(&["up", "--name", "nohup"]);
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let up = fixture.spawn(command);
+    assert!(eventually(Duration::from_secs(10), || {
+        fixture
+            .entry("nohup")
+            .and_then(|entry| fixture.supervisor_pid(&entry.id))
+            .is_some()
+    }));
+    unsafe {
+        libc::kill(up.pid(), libc::SIGHUP);
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(process_exists(up.pid()));
+    assert!(fixture.entry("nohup").is_some());
+    unsafe {
+        libc::kill(up.pid(), libc::SIGTERM);
+    }
+    let output = up.wait_with_timeout(Duration::from_secs(30));
+    assert_eq!(output.code(), 128 + libc::SIGTERM, "{output:#?}");
+    assert!(fixture.entry("nohup").is_none());
 }

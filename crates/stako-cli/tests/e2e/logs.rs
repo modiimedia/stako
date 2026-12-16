@@ -89,6 +89,30 @@ fn logs_since_filters_by_time() {
     assert_eq!(none.stdout, "", "{}", none.stdout);
     let invalid = fixture.stako(&["since", "logs", "--since", "yesterday-ish"]);
     assert_eq!(invalid.code(), 2);
+    let past = fixture.stako(&["since", "logs", "--since", "2000-01-01T02:00:00+02:00"]);
+    past.ok();
+    assert!(past.stdout.contains("other says hi"), "{}", past.stdout);
+    let future = fixture.stako(&["since", "logs", "--since", "2999-01-01T00:00:00Z", "--all"]);
+    future.ok();
+    assert_eq!(future.stdout, "");
+}
+
+#[test]
+fn logs_of_a_crashed_stack_are_still_readable() {
+    let fixture = Fixture::new(CHATTY);
+    let up = fixture.up(&["--name", "broken"]);
+    let supervisor = fixture.supervisor_pid(&up.id).expect("a supervisor");
+    unsafe {
+        libc::kill(supervisor, libc::SIGKILL);
+    }
+    fixture.wait_until_crashed(&up.id);
+    let logs = fixture.stako(&["broken", "logs", "other"]);
+    logs.ok();
+    assert!(logs.stdout.contains("other says hi"), "{}", logs.stdout);
+    let follow = fixture.stako(&["broken", "logs", "other", "-f"]);
+    assert_eq!(follow.code(), 1, "{follow:#?}");
+    assert!(follow.stdout.contains("other says hi"), "{}", follow.stdout);
+    assert!(follow.stderr.contains("isn't running"), "{}", follow.stderr);
 }
 
 #[test]

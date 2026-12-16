@@ -1,61 +1,105 @@
 use std::io;
 use std::os::unix::process::ExitStatusExt;
-use std::process::{Command, ExitStatus};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::process::{Child, Command, ExitStatus};
+use std::sync::{Arc, Mutex, MutexGuard};
 
+use stako_manifest::ResolvedStack;
 use stako_state::StackEntry;
 
 use crate::cli::RunArgs;
 use crate::context::Ctx;
+use crate::environment::with_stack_env;
 use crate::error::{CliError, Exit, Result};
 use crate::launch::{
     LaunchOptions, Phase, PhaseGuard, launch, park_forever, prepare, print_failure,
     remove_on_interrupt, start_failure, wait_until_ready,
 };
 use crate::signals;
-use crate::teardown;
+use crate::teardown::{self, SupervisorPid};
+
+pub const FORWARDED: [libc::c_int; 1] = [libc::SIGTERM];
+
+#[derive(Debug, Default)]
+struct Slot {
+    pid: Option<libc::pid_t>,
+    pending: Vec<libc::c_int>,
+    exited: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ChildSlot {
+    slot: Arc<Mutex<Slot>>,
+}
+
+impl ChildSlot {
+    fn lock(&self) -> MutexGuard<'_, Slot> {
+        self.slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn forward(&self, signal: libc::c_int) {
+        let mut slot = self.lock();
+        match slot.pid {
+            Some(pid) => unsafe {
+                libc::kill(pid, signal);
+            },
+            None if !slot.exited => slot.pending.push(signal),
+            None => {}
+        }
+    }
+
+    fn started(&self, child: &Child) {
+        let mut slot = self.lock();
+        let pid = libc::pid_t::try_from(child.id()).ok();
+        slot.pid = pid;
+        if let Some(pid) = pid {
+            for signal in std::mem::take(&mut slot.pending) {
+                unsafe {
+                    libc::kill(pid, signal);
+                }
+            }
+        }
+    }
+
+    fn exited(&self) {
+        let mut slot = self.lock();
+        slot.pid = None;
+        slot.exited = true;
+        slot.pending.clear();
+    }
+}
 
 pub fn run(ctx: &Ctx, args: RunArgs) -> Result<Exit> {
-    let stako_failed = |error: CliError| error.with_exit(Exit::Code(Exit::STAKO_FAILED));
     let options = LaunchOptions {
         name: None,
         default_ports: false,
         start: args.start.clone(),
     };
-    let prepared = prepare(&options).map_err(stako_failed)?;
-    let signals = signals::install().map_err(|error| stako_failed(error.into()))?;
-    let mut launched = launch(ctx, &options, prepared).map_err(stako_failed)?;
+    let prepared = prepare(&ctx.paths, &options)?;
+    let mut launched = launch(ctx, &options, prepared)?;
     let entry = launched.entry.clone();
     let guard = PhaseGuard::new();
-    let child_pid = Arc::new(AtomicI32::new(0));
-    let forward_to = child_pid.clone();
+    let child = ChildSlot::default();
+    let forwarding = child.clone();
     let forwarding_guard = guard.clone();
     let stack_name = entry.name.clone();
     remove_on_interrupt(
-        signals,
-        ctx.paths.clone(),
-        entry.clone(),
-        launched.process.child.id(),
-        guard.clone(),
-        move |received| match forwarding_guard.get() {
-            Phase::Running => {
-                let pid = forward_to.load(Ordering::SeqCst);
-                if pid > 0 && received.sent_by_a_process() {
-                    unsafe {
-                        libc::kill(pid, received.signal);
-                    }
-                }
-            }
-            _ => eprintln!("stako: still removing stack {stack_name}"),
+        &mut launched,
+        &ctx.paths,
+        &guard,
+        move |signal| match forwarding_guard.get() {
+            Phase::Running if FORWARDED.contains(&signal) => forwarding.forward(signal),
+            Phase::Removing => eprintln!("stako: still removing stack {stack_name}"),
+            _ => {}
         },
-    )
-    .map_err(|error| stako_failed(error.into()))?;
+    )?;
     eprintln!(
         "Starting throwaway stack {} ({} services)",
         entry.name,
         launched.stack.services.len()
     );
+    let supervisor = launched.supervisor;
     let ready = wait_until_ready(&mut launched, false);
     if let Err(error) = ready {
         if guard.advance(Phase::Finished) == Phase::Interrupted {
@@ -63,13 +107,20 @@ pub fn run(ctx: &Ctx, args: RunArgs) -> Result<Exit> {
         }
         let failure = start_failure(&ctx.paths, &entry, &error);
         print_failure(&entry, &failure);
-        finish(ctx, &entry, args.keep, "it failed to start");
+        let _ = finish(
+            ctx,
+            &entry,
+            supervisor,
+            &guard,
+            args.keep,
+            "it failed to start",
+        );
         return Err(CliError::silent(Exit::Code(Exit::STAKO_FAILED)));
     }
     if guard.advance(Phase::Running) == Phase::Interrupted {
         park_forever();
     }
-    let status = run_child(&args, &launched.stack.client_env, &child_pid);
+    let status = run_child(&args, &launched.stack, &child);
     guard.advance(Phase::Finished);
     let exit = match status {
         Ok(status) => exit_for(status),
@@ -87,22 +138,52 @@ pub fn run(ctx: &Ctx, args: RunArgs) -> Result<Exit> {
         }
     };
     let failed = exit != 0;
-    finish(ctx, &entry, args.keep && failed, "the command failed");
+    let removed = finish(
+        ctx,
+        &entry,
+        supervisor,
+        &guard,
+        args.keep && failed,
+        "the command failed",
+    );
+    if !removed && !failed {
+        return Ok(Exit::Code(Exit::STAKO_FAILED));
+    }
     Ok(Exit::Code(exit))
 }
 
-fn run_child(
-    args: &RunArgs,
-    env: &std::collections::BTreeMap<String, String>,
-    child_pid: &AtomicI32,
-) -> io::Result<ExitStatus> {
+fn run_child(args: &RunArgs, stack: &ResolvedStack, slot: &ChildSlot) -> io::Result<ExitStatus> {
     let mut command = Command::new(&args.command[0]);
-    command.args(&args.command[1..]).envs(env);
-    let mut child = command.spawn()?;
-    child_pid.store(i32::try_from(child.id()).unwrap_or(0), Ordering::SeqCst);
+    command.args(&args.command[1..]);
+    with_stack_env(&mut command, stack);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            slot.exited();
+            return Err(error);
+        }
+    };
+    slot.started(&child);
+    let waited = wait_without_reaping(&child);
+    slot.exited();
     let status = child.wait();
-    child_pid.store(0, Ordering::SeqCst);
-    status
+    waited.and(status)
+}
+
+fn wait_without_reaping(child: &Child) -> io::Result<()> {
+    let pid = libc::id_t::from(child.id());
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let result =
+            unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT) };
+        if result == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
 }
 
 fn exit_for(status: ExitStatus) -> u8 {
@@ -113,19 +194,33 @@ fn exit_for(status: ExitStatus) -> u8 {
     }
 }
 
-fn finish(ctx: &Ctx, entry: &StackEntry, keep: bool, why: &str) {
+fn finish(
+    ctx: &Ctx,
+    entry: &StackEntry,
+    supervisor: Option<SupervisorPid>,
+    guard: &PhaseGuard,
+    keep: bool,
+    why: &str,
+) -> bool {
     if keep {
         eprintln!(
             "stako: keeping stack {} because {why} (--keep); remove it with `stako {} down`",
             entry.name, entry.name
         );
-        return;
+        return true;
     }
-    match teardown::remove(&ctx.paths, entry, None) {
-        Ok(_) => eprintln!("Removed stack {}", entry.name),
-        Err(error) => eprintln!(
-            "stako: could not remove stack {}: {error}\nRemove it with `stako {} down`, or `stako prune`.",
-            entry.name, entry.name
-        ),
+    guard.advance(Phase::Removing);
+    match teardown::remove(&ctx.paths, entry, supervisor) {
+        Ok(_) => {
+            eprintln!("Removed stack {}", entry.name);
+            true
+        }
+        Err(error) => {
+            eprintln!(
+                "stako: could not remove stack {}: {error}\nRemove it with `stako {} down`, or `stako prune`.",
+                entry.name, entry.name
+            );
+            false
+        }
     }
 }

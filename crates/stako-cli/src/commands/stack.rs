@@ -1,40 +1,46 @@
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 
+use stako_manifest::ResolvedStack;
 use stako_state::StackEntry;
 use stako_supervisor::{ClientError, ErrorKind, StackFile};
 
 use crate::cli::{ExecArgs, ForceArgs, JsonArgs, ServicesArgs};
 use crate::commands::status::services_table;
 use crate::context::{Ctx, observe};
+use crate::environment::{check_env, with_stack_env};
 use crate::error::{CliError, Exit, Result};
 use crate::format::shell_quote;
 use crate::launch::FAILURE_LOG_LINES;
 use crate::logread::last_lines;
-use crate::output::{RemovedOutput, RemovedStack, ServicesOutput, emit, print_json};
+use crate::output::{RemovalReason, RemovedOutput, RemovedStack, ServicesOutput, emit, print_json};
 use crate::teardown;
 
-pub fn client_env(ctx: &Ctx, entry: &StackEntry) -> Result<BTreeMap<String, String>> {
+pub fn stack_env(ctx: &Ctx, entry: &StackEntry) -> Result<ResolvedStack> {
     let file = StackFile::read(&ctx.paths, &entry.id).map_err(|error| {
         CliError::failed(format!(
             "could not read the environment of stack {}: {error}",
             entry.name
         ))
     })?;
-    Ok(file.stack.client_env)
+    check_env(&file.stack.client_env).map_err(|problem| {
+        CliError::failed(format!(
+            "the environment of stack {} is damaged: {problem}",
+            entry.name
+        ))
+    })?;
+    Ok(file.stack)
 }
 
 pub fn exec(ctx: &Ctx, entry: &StackEntry, args: ExecArgs) -> Result<Exit> {
-    let env =
-        client_env(ctx, entry).map_err(|error| error.with_exit(Exit::Code(Exit::STAKO_FAILED)))?;
+    let stack = stack_env(ctx, entry)?;
     ctx.touch(entry);
-    let error = Command::new(&args.command[0])
-        .args(&args.command[1..])
-        .envs(&env)
-        .exec();
+    let mut command = Command::new(&args.command[0]);
+    command.args(&args.command[1..]);
+    with_stack_env(&mut command, &stack);
+    let error = command.exec();
     let code = if error.kind() == io::ErrorKind::NotFound {
         Exit::NOT_FOUND
     } else {
@@ -50,17 +56,16 @@ pub fn exec(ctx: &Ctx, entry: &StackEntry, args: ExecArgs) -> Result<Exit> {
 }
 
 pub fn env(ctx: &Ctx, entry: &StackEntry, args: JsonArgs) -> Result<Exit> {
-    let env = client_env(ctx, entry)?;
+    let env = stack_env(ctx, entry)?.client_env;
     ctx.touch(entry);
     if args.json {
-        print_json(&env)?;
-        return Ok(Exit::Success);
+        return print_json(&env).map(|_| Exit::Success);
     }
     let mut out = String::new();
     for (name, value) in &env {
         let _ = writeln!(out, "export {name}={}", shell_quote(value));
     }
-    emit(&out);
+    emit(&out)?;
     Ok(Exit::Success)
 }
 
@@ -115,6 +120,9 @@ pub fn control(ctx: &Ctx, entry: &StackEntry, action: Action, args: ServicesArgs
             }
             return Err(CliError::silent(Exit::Failure));
         }
+        Err(ClientError::Rejected(reply)) if reply.kind == ErrorKind::UnknownService => {
+            return Err(CliError::usage(reply.message));
+        }
         Err(error) => return Err(error.into()),
     };
     if args.json {
@@ -130,7 +138,7 @@ pub fn control(ctx: &Ctx, entry: &StackEntry, action: Action, args: ServicesArgs
         args.services.join(", "),
         entry.name
     );
-    emit(&services_table(&services));
+    emit(&services_table(&services))?;
     Ok(Exit::Success)
 }
 
@@ -141,20 +149,26 @@ pub fn down(ctx: &Ctx, entry: &StackEntry, args: ForceArgs) -> Result<Exit> {
         eprintln!("Stopping stack {}", entry.name);
     }
     let removal = teardown::remove(&ctx.paths, entry, None)?;
+    if removal.already_removed {
+        return Err(CliError::new(
+            Exit::NotFound,
+            format!("stack {} was removed by another stako", entry.name),
+        ));
+    }
     if args.json {
         print_json(&RemovedOutput {
             removed: RemovedStack {
                 id: entry.id.clone(),
                 name: entry.name.clone(),
                 owner: entry.owner.clone(),
-                reason: "down".to_owned(),
+                reason: RemovalReason::Down,
                 removed: true,
                 error: None,
                 leftover_processes: removal.leftover_processes,
             },
         })?;
     } else {
-        emit(&format!("Removed stack {}\n", entry.name));
+        emit(&format!("Removed stack {}\n", entry.name))?;
     }
     Ok(Exit::Success)
 }

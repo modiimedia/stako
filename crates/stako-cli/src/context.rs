@@ -88,7 +88,7 @@ impl Ctx {
 }
 
 pub fn find_stack<'a>(registry: &'a Registry, name: &str) -> Option<&'a StackEntry> {
-    registry.by_name(name).or_else(|| registry.by_id(name))
+    registry.by_id(name).or_else(|| registry.by_name(name))
 }
 
 pub fn stack_list_hint(registry: &Registry) -> String {
@@ -152,7 +152,7 @@ pub fn observe(paths: &Paths, entry: &StackEntry) -> Observed {
                 return Observed {
                     state: StackState::Starting,
                     status: None,
-                    note: Some(error.to_string()),
+                    note: Some(format!("the supervisor didn't report its status: {error}")),
                 };
             }
         }
@@ -200,5 +200,6 @@ pub fn stack_info(paths: &Paths, entry: &StackEntry, observed: &Observed) -> Sta
             .as_ref()
             .map(|status| status.services.clone())
             .unwrap_or_default(),
+        note: observed.note.clone(),
     }
 }

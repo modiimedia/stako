@@ -225,7 +225,7 @@ pub fn check_name_available(paths: &Paths, name: &str) -> Result<()> {
 }
 
 fn ensure_name_free(registry: &Registry, name: &str) -> Result<()> {
-    match registry.by_name(name) {
+    match registry.by_name(name).or_else(|| registry.by_id(name)) {
         Some(holder) => Err(Error::NameTaken {
             name: name.to_string(),
             holder_id: holder.id.clone(),
@@ -242,7 +242,7 @@ fn pick_name(registry: &Registry, requested: Option<&str>, manifest_name: &str) 
     }
     loop {
         let name = names::generate_name(manifest_name);
-        if registry.by_name(&name).is_none() {
+        if ensure_name_free(registry, &name).is_ok() {
             return Ok(name);
         }
     }
@@ -251,7 +251,10 @@ fn pick_name(registry: &Registry, requested: Option<&str>, manifest_name: &str) 
 fn pick_id(guard: &RegistryGuard) -> Result<String> {
     loop {
         let id = names::generate_stack_id();
-        if guard.registry().by_id(&id).is_none() && !guard.paths().stack_dir(&id)?.exists() {
+        if guard.registry().by_id(&id).is_none()
+            && guard.registry().by_name(&id).is_none()
+            && !guard.paths().stack_dir(&id)?.exists()
+        {
             return Ok(id);
         }
     }
@@ -427,6 +430,29 @@ mod tests {
             "{error}"
         );
         assert!(Registry::load(&paths).unwrap().stacks.is_empty());
+    }
+
+    #[test]
+    fn a_name_cannot_be_another_stacks_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::for_root(dir.path()).unwrap();
+        let mut id = names::generate_stack_id();
+        while names::validate_name(&id).is_err() {
+            id = names::generate_stack_id();
+        }
+        let first = create_stack(&paths, &plan(23000), new_stack(Some("first"))).unwrap();
+        let first_id = first.entry.id.clone();
+        drop(first.lock);
+        if names::validate_name(&first_id).is_ok() {
+            let error = create_stack(&paths, &plan(23000), new_stack(Some(&first_id))).unwrap_err();
+            assert!(matches!(error, Error::NameTaken { .. }), "{error}");
+        }
+        let named = create_stack(&paths, &plan(23000), new_stack(Some(&id))).unwrap();
+        drop(named.lock);
+        let guard = Registry::lock(&paths).unwrap();
+        for _ in 0..50 {
+            assert_ne!(pick_id(&guard).unwrap(), id);
+        }
     }
 
     #[test]

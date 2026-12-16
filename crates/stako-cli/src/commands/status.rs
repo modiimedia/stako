@@ -21,7 +21,7 @@ pub fn status(ctx: &Ctx, entry: &StackEntry, args: JsonArgs) -> Result<Exit> {
     if let Some(note) = &observed.note {
         let _ = writeln!(out, "\nNote: {note}");
     }
-    emit(&out);
+    emit(&out)?;
     Ok(Exit::Success)
 }
 

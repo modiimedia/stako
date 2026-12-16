@@ -1,3 +1,4 @@
+use std::os::unix::process::CommandExt;
 use std::time::Duration;
 
 use crate::SIMPLE;
@@ -80,30 +81,80 @@ services:
     assert_eq!(fixture.registry().stacks.len(), 1);
 }
 
-#[test]
-fn an_interrupted_run_forwards_the_signal_and_removes_the_stack() {
-    let fixture = Fixture::new(SIMPLE);
+fn counting_script(pid_file: &std::path::Path, signal: &str) -> String {
+    format!(
+        "trap 'count=$((count+1))' {signal}; echo $$ > {pid}.tmp; mv {pid}.tmp {pid}; \
+         while [ \"${{count:-0}}\" -eq 0 ]; do sleep 0.05; done; sleep 1; \
+         echo \"got {signal} $count times\"; exit 42",
+        pid = pid_file.display()
+    )
+}
+
+fn start_counting_run(
+    fixture: &Fixture,
+    signal: &str,
+) -> (crate::support::KillOnDrop, i32, String) {
     let pid_file = fixture.work.join("child.pid");
-    let script = format!(
-        "echo $$ > {}; trap 'echo got INT; exit 42' INT; while true; do sleep 0.1; done",
-        pid_file.display()
-    );
-    let run = fixture.spawn(fixture.command(&["run", "--", "sh", "-c", &script]));
-    assert!(eventually(Duration::from_secs(20), || pid_file.exists()
-        && std::fs::read_to_string(&pid_file)
-            .is_ok_and(|text| text.ends_with('\n'))));
+    let script = counting_script(&pid_file, signal);
+    let mut command = fixture.command(&["run", "--", "sh", "-c", &script]);
+    command.process_group(0);
+    let run = fixture.spawn(command);
+    assert!(eventually(Duration::from_secs(20), || pid_file.exists()));
     let child: i32 = std::fs::read_to_string(&pid_file)
         .unwrap()
         .trim()
         .parse()
         .unwrap();
-    let stack = fixture.registry().stacks[0].clone();
+    let stack = fixture.registry().stacks[0].name.clone();
+    (run, child, stack)
+}
+
+#[test]
+fn a_sigterm_sent_to_run_is_forwarded_to_the_command() {
+    let fixture = Fixture::new(SIMPLE);
+    let (run, child, stack) = start_counting_run(&fixture, "TERM");
     unsafe {
-        libc::kill(run.pid(), libc::SIGINT);
+        libc::kill(run.pid(), libc::SIGTERM);
     }
     let output = run.wait_with_timeout(Duration::from_secs(30));
     assert_eq!(output.code(), 42, "{output:#?}");
-    assert!(output.stdout.contains("got INT"), "{output:#?}");
+    assert!(output.stdout.contains("got TERM 1 times"), "{output:#?}");
     assert!(!process_exists(child));
-    assert!(fixture.entry(&stack.name).is_none());
+    assert!(fixture.entry(&stack).is_none());
+}
+
+#[test]
+fn a_sigint_sent_to_the_process_group_reaches_the_command_once() {
+    let fixture = Fixture::new(SIMPLE);
+    let (run, child, stack) = start_counting_run(&fixture, "INT");
+    unsafe {
+        libc::kill(-run.pid(), libc::SIGINT);
+    }
+    let output = run.wait_with_timeout(Duration::from_secs(30));
+    assert_eq!(output.code(), 42, "{output:#?}");
+    assert!(output.stdout.contains("got INT 1 times"), "{output:#?}");
+    assert!(!process_exists(child));
+    assert!(fixture.entry(&stack).is_none());
+}
+
+#[test]
+fn run_drops_variables_from_outside_the_stack() {
+    let fixture = Fixture::new(SIMPLE);
+    let output = fixture.stako_with(
+        &[
+            "run",
+            "--",
+            "sh",
+            "-c",
+            "echo \"stack=$STAKO_STACK dir=${STAKO_STACK_DIR:+set}\"",
+        ],
+        &[
+            ("STAKO_STACK", "elsewhere"),
+            ("STAKO_STACK_DIR", "/nowhere"),
+        ],
+    );
+    output.ok();
+    assert!(output.stdout.starts_with("stack=demo-"), "{output:#?}");
+    assert!(output.stdout.contains("dir=set"), "{output:#?}");
+    assert!(!output.stdout.contains("/nowhere"), "{output:#?}");
 }
