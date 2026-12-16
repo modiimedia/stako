@@ -6,6 +6,7 @@ members = [
     "crates/stako-supervisor",
     "crates/stako-cli",
     "xtask",
+    "examples/shopfront",
 ]
 
 [workspace.package]
