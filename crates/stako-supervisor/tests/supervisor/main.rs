@@ -1,3 +1,4 @@
+mod compose;
 mod concurrency;
 mod crash;
 mod health;

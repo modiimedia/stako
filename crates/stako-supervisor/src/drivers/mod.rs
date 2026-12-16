@@ -1,3 +1,4 @@
+mod compose;
 mod run;
 
 use std::collections::BTreeMap;
@@ -6,6 +7,7 @@ use std::sync::Arc;
 
 use stako_manifest::{Driver, ResolvedService, ResolvedStack, Signal};
 
+pub use compose::{ComposeDriver, DEFAULT_COMPOSE_COMMAND, TEARDOWN_DIR, remove_compose_project};
 pub use run::RunDriver;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,10 +54,13 @@ pub struct Drivers {
 
 impl Drivers {
     pub fn for_stack(stack: &ResolvedStack) -> Drivers {
-        let _ = stack;
+        let compose: Arc<dyn ServiceDriver> = match &stack.compose {
+            Some(compose) => Arc::new(ComposeDriver::new(compose, &stack.client_env)),
+            None => Arc::new(NoComposeProject),
+        };
         Drivers {
             run: Arc::new(RunDriver),
-            compose: Arc::new(ComposeUnavailable),
+            compose,
         }
     }
 
@@ -67,16 +72,16 @@ impl Drivers {
     }
 }
 
-struct ComposeUnavailable;
+struct NoComposeProject;
 
-impl ServiceDriver for ComposeUnavailable {
+impl ServiceDriver for NoComposeProject {
     fn name(&self) -> &'static str {
         "compose"
     }
 
     fn launch(&self, name: &str, _: &ResolvedService) -> Result<LaunchCommand, DriverError> {
         Err(DriverError(format!(
-            "service `{name}` uses `compose:`, which this build of stako cannot run yet"
+            "service `{name}` uses `compose:`, but the manifest has no `compose` section"
         )))
     }
 }

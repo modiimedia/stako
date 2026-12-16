@@ -205,16 +205,40 @@ A driver only describes commands; the core runs them. It spawns the `launch` com
 
 `Drivers::for_stack(&ResolvedStack)` builds the drivers for a stack, and `Drivers::for_service(&ResolvedService)` picks one by `service.driver`. The run driver, `RunDriver`, launches `Driver::Run { argv, cwd }` with the service's `env`, and stops with the service's `stop.signal`.
 
-### Adding the Compose driver (W4)
+### The Compose driver
 
-Compose services already have a slot: `Drivers::for_stack` currently maps `Driver::Compose` to a placeholder whose `launch` fails with "service `x` uses `compose:`, which this build of stako cannot run yet". W4:
+`ComposeDriver::new(&ResolvedCompose, &client_env)` is what `Drivers::for_stack` uses for `compose:` services when the stack has a Compose project. (A stack without one gets a placeholder whose `launch` fails with "service `x` uses `compose:`, but the manifest has no `compose` section"; validation already rules that out.)
 
-1. Adds `src/drivers/compose.rs` with a driver built from `stack.compose` (project, files, command) and `stack.client_env`:
-   - `prepare`: one `<compose> create <svc…>` for all the services passed in, with the stack's environment (`client_env`, which includes `COMPOSE_PROJECT_NAME` and `COMPOSE_FILE`);
-   - `launch`: `<compose> up --no-deps --no-log-prefix --no-color --exit-code-from <svc> <svc>`, with the service's `env`, in the manifest directory;
-   - `stop`: `StopAction::Command(<compose> stop -t <stop.timeout in seconds> <svc>)`.
-2. Replaces the placeholder in `Drivers::for_stack` with it. Nothing in the core changes.
-3. Adds a function for removing a stack's project (`<compose> -p stako-<id> down -v`, from the registry entry's `compose_project` and `compose_command`), which W5's `down` and `prune` call after `stop_leftover_processes`. The attached `compose up` processes are ordinary process groups, so the core's records and crash cleanup already cover them.
+Every command it builds starts with the manifest's `compose.command` (default `docker compose`, `DEFAULT_COMPOSE_COMMAND`), then `-p <project> -f <file>…` with the stack's project (`stako-<id>`) and absolute Compose files, so the project never depends on the inherited environment, a `.env` file, or whether the Compose implementation reads `COMPOSE_FILE`. Each runs in the directory of the first Compose file, which is Compose's own project directory (relative paths in the file resolve against it either way).
+
+| Method | Command | Environment |
+|---|---|---|
+| `prepare` | `<compose> -p <project> -f … create <svc…>`: one command for every Compose service being started, in the order given, each Compose service once. Nothing when no service is passed. | the stack's `client_env` |
+| `launch` | `<compose> -p <project> -f … up --no-deps --no-log-prefix --no-color --exit-code-from <svc> <svc>` | the service's `env` |
+| `stop` | `StopAction::Command(<compose> -p <project> -f … stop -t <seconds> <svc>)`, with `stop.timeout` rounded up to whole seconds (at least 1), so Compose never gets less time than the manifest asked for. | the service's `env` |
+
+`<svc>` is the Compose service (`compose: postgres`), not the stako service's name. `prepare` runs once per start operation, so concurrent `up`s never race to create the network; `create` also creates the project's named volumes and pulls missing images. A service's `env` holds `COMPOSE_PROJECT_NAME` and `COMPOSE_FILE` (built-in variables), so a `cmd` health check such as `docker compose exec -T postgres pg_isready` and a task such as the example's `migrate` reach the stack's own project.
+
+The attached `compose up` is an ordinary process group with a process record, so restarts, logs, health checks and crash cleanup work as for run services. `stop_leftover_processes` sends it `SIGTERM`, on which Compose stops the service's container; a `SIGKILL`ed `compose up` leaves its container running. Either way the containers, volumes and networks remain until `remove_compose_project` runs.
+
+### Removing a Compose project
+
+```rust
+pub fn remove_compose_project(entry: &stako_state::StackEntry) -> Result<(), stako_supervisor::Error>
+```
+
+`down` and `prune` call it after the supervisor has stopped (or `stop_leftover_processes` has run), before `remove_stack`. It needs only the registry entry, and runs
+
+```
+<compose_command> -p <compose_project> down -v --remove-orphans
+```
+
+- **No `-f`, ever.** Compose finds the project's containers, networks and named volumes by their `com.docker.compose.project` label, so `down` by project name removes everything whether or not the source directory and Compose files still exist. With `-f`, Compose would interpolate the file, and a file written as the manifest docs recommend (`${POSTGRES_PORT:?run via stako}`) fails without the stack's environment, which the registry entry doesn't hold.
+- **From `/`** (`TEARDOWN_DIR`), with every inherited `COMPOSE_*` variable removed. A `.env` file in the source directory, or a `COMPOSE_FILE` inherited from `stako exec`, would otherwise make Compose load a Compose file and fail the same way.
+- A stack uses Compose when its entry has a `compose_command` or any `compose_files`; otherwise the function returns `Ok(())` without running anything. `up` should therefore record `compose_command` (the resolved `compose.command`, default included) and `compose_files` for every Compose stack. A missing or empty `compose_command` with files recorded falls back to `docker compose`.
+- It refuses (`Error::Compose`) an entry whose `compose_project` isn't `stako-<id>`, so a damaged entry can't remove another project's volumes.
+- It is safe to call again: removing a project that is already gone succeeds.
+- A command that can't be run, or exits non-zero, gives `Error::Compose { project, message }` with the command and its last stderr lines. Keep the registry entry in that case, so `prune` can try again.
 
 ## Crash cleanup
 
@@ -230,6 +254,8 @@ For `down` and `prune` on a crashed stack. Hold the stack's lock first (`stako_s
 4. saves `processes.json` with only the records it failed to stop.
 
 `LeftoverCleanup` lists the records `stopped` by `SIGTERM`, `killed`, `stale` (nothing to signal) and `failed` (with a reason); `is_complete()` is true when nothing failed. A record whose leader is gone can't be signalled safely even if other members of its group remain, so they are left alone. Records carry no stop signal, so cleanup always uses `SIGTERM`; pass the largest `stop.timeout` from the stack's `resolved.json` if it is still there, or the default 10 s.
+
+For a stack with Compose services, follow it with `remove_compose_project(&entry)`: stopping the attached `compose up` processes stops (or, after `SIGKILL`, leaves running) the containers, but only `down` removes them, their volumes and the network.
 
 ## The lock
 
@@ -277,7 +303,7 @@ fn start(paths: &Paths, created: stako_state::CreatedStack, stack: stako_manifes
 
 ## Tests
 
-`tests/supervisor/` runs the supervisor as a real separate process. The test binary is its own harness: `supervisor_harness` is a test that does nothing unless `STAKO_TEST_SUPERVISE=<id>` is set, in which case it calls `SuperviseArgs::from_inherited_fds` and `supervise` and exits. `support::Fixture::launch` writes a manifest to a temporary directory, resolves it, creates the stack under a temporary `STAKO_HOME`, and starts the test binary through `spawn_supervisor` with `supervisor_harness --exact`. `STAKO_TEST_LOG_MAX_BYTES` sets the rotation size. Dropping a `Stack` kills its supervisor and runs `stop_leftover_processes`, so no test leaves processes behind. It also removes the stack's socket. `closed_fds_harness` is a second harness: with `STAKO_TEST_CLOSED_FDS` set, it closes descriptors 0 to 4 and checks that `spawn_supervisor` still reports a failed `exec` and still starts a working supervisor. `concurrency.rs` covers overlapping `stop`, `restart` and `shutdown` requests and readiness during a dependency's restart. Tests wait by polling (`eventually`, `wait_for_state`), never by fixed sleeps alone, and `ReservedPort` holds a bound but not yet listening socket so no other process can take a port a test is about to use.
+`tests/supervisor/` runs the supervisor as a real separate process. The test binary is its own harness: `supervisor_harness` is a test that does nothing unless `STAKO_TEST_SUPERVISE=<id>` is set, in which case it calls `SuperviseArgs::from_inherited_fds` and `supervise` and exits. `support::Fixture::launch` writes a manifest to a temporary directory, resolves it, creates the stack under a temporary `STAKO_HOME`, and starts the test binary through `spawn_supervisor` with `supervisor_harness --exact`. `STAKO_TEST_LOG_MAX_BYTES` sets the rotation size. Dropping a `Stack` kills its supervisor and runs `stop_leftover_processes`, so no test leaves processes behind. It also removes the stack's socket. `closed_fds_harness` is a second harness: with `STAKO_TEST_CLOSED_FDS` set, it closes descriptors 0 to 4 and checks that `spawn_supervisor` still reports a failed `exec` and still starts a working supervisor. `compose.rs` needs Docker and Compose: each test checks `docker info` and `docker compose version` first and returns early, printing why (visible with `--nocapture`), when either fails, as on GitHub's macOS runners. It copies `examples/shopfront` into a temporary directory, leases ports through `create_stack` from a pool of its own (so parallel tests never lease the same block), runs the `test` profile, and covers two stacks' Postgres data staying apart, one `compose create` per start operation for both Compose services, `compose stop`, and a `SIGKILL`ed supervisor whose source directory is deleted leaving no containers, volumes or networks after `stop_leftover_processes` and `remove_compose_project`. A drop guard runs `docker compose -p <project> down -v --remove-orphans` for every project a test creates, even when it fails. `concurrency.rs` covers overlapping `stop`, `restart` and `shutdown` requests and readiness during a dependency's restart. Tests wait by polling (`eventually`, `wait_for_state`), never by fixed sleeps alone, and `ReservedPort` holds a bound but not yet listening socket so no other process can take a port a test is about to use.
 
 ## Layout
 
@@ -290,7 +316,7 @@ fn start(paths: &Paths, created: stako_state::CreatedStack, stack: stako_manifes
 | `startup.rs` | `spawn_supervisor`, the fixed descriptors and the startup pipe. |
 | `protocol.rs` | Every message type and the versioned codec. |
 | `stack_file.rs` | `resolved.json`. |
-| `drivers/` | The driver trait, `RunDriver`, and the Compose placeholder. |
+| `drivers/` | The driver trait, `RunDriver`, and `ComposeDriver` with `remove_compose_project` (`drivers/compose.rs`). |
 | `health.rs` | Health checks and the HTTP client. |
 | `logs.rs` | Log files, rotation and paths. |
 | `process.rs` | Spawning, signalling groups, process records. |
