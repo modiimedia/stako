@@ -87,11 +87,11 @@ There is one binary, `stako`. It acts as the CLI, and as a stack's supervisor wh
 | Registry | `<root>/registry.json`, plus `<root>/registry.lock`, which is never replaced |
 | Stack directory | `<root>/stacks/<id>/`: manifest snapshot, resolved env, logs, pinned artifacts, `supervisor.lock`, `processes.json`, `last_activity` |
 | Machine config | `~/.config/stako/config.toml`, optional. See [Machine config](#machine-config). |
-| Supervisor sockets | `$XDG_RUNTIME_DIR/stako/` on Linux, falling back to `/tmp/stako-<uid>/`; `/tmp/stako-<uid>/` on macOS. If `$STAKO_HOME` is set, the directory name gets a short hash of it, so isolated test setups don't share sockets. |
+| Supervisor sockets | `$XDG_RUNTIME_DIR/stako/` on Linux, falling back to `/tmp/stako-<uid>/`; `/tmp/stako-<uid>/` on macOS. If `$STAKO_HOME` is set, the directory name gets a short hash of it (`stako-<hash>`, `stako-<uid>-<hash>`), so isolated test setups don't share sockets. Each stack's socket is `<id>.sock`. |
 
-**The registry** is only read and written while holding an exclusive lock on `registry.lock`. Writes go to a temporary file, are flushed, then renamed over `registry.json`. Locking a separate file matters: renaming over a locked file would let two processes each believe they hold the lock.
+**The registry** is only changed while holding an exclusive lock on `registry.lock`, and only read while holding at least a shared one. Writes go to a temporary file, are flushed, then renamed over `registry.json`. The file has a format `version`, and a stako that doesn't know the version refuses it. Locking a separate file matters: renaming over a locked file would let two processes each believe they hold the lock.
 
-**Socket directories** in `/tmp` are created with mode `0700`, and stako refuses to use one that is a symlink, isn't owned by the current user, or is readable by others. Socket paths are kept under 104 bytes, the macOS limit.
+**Socket directories** are created with mode `0700`, and stako refuses to use one that is a symlink, isn't owned by the current user, or that anyone else can access. The state root and stack directories are also created with mode `0700`. Socket paths are kept under 104 bytes, the macOS limit.
 
 ### The registry
 
@@ -126,9 +126,11 @@ The Compose project is always `stako-<id>`, never derived from the name, so it i
 
 A stack's supervisor holds an exclusive lock on its `supervisor.lock` for as long as it runs. `stako up` takes that lock first and hands it to the supervisor, so a stack is never without it while starting. The operating system releases the lock when the holder dies, even from `SIGKILL`, so a stack is `crashed` exactly when its lock can be taken. That avoids trusting process IDs, which get reused. Commands that only read, like `stako ls`, never change the registry.
 
+The lock is a `flock` lock, which belongs to the open file, so `up` and the supervisor share it across `exec`, and it stays held until the last copy of the descriptor closes. Checking liveness tries the lock on a separate descriptor, which never disturbs the holder. The supervisor sets the descriptor close-on-exec as soon as it starts, so the services it runs never inherit the lock: if they did, a stack whose supervisor died would still look alive.
+
 ### Ports
 
-- The pool is **20000–32767** by default, in blocks of 100, which gives up to 127 stacks per machine.
+- The pool is **20000–32767** by default, in blocks of 100 starting at the pool's first port, which gives up to 127 stacks per machine. Only whole blocks inside the pool are leased.
 - Every port any stack holds is recorded in the registry. A block lease, or a `--default-ports` claim, is refused if it overlaps a port held by **any** stack on the machine, from any manifest.
 - Inside a block, ports are numbered by service name, then port name. A stack's ports are fixed for its lifetime and stored in its registry entry.
 
@@ -138,7 +140,7 @@ stako doesn't own the machine's ports, so it has to work around three kinds of o
 
 **The operating system's ephemeral range.** Outgoing connections borrow ports from it, so a port in that range can be taken at any moment. Linux defaults to 32768–60999 and macOS to 49152–65535, but both can be changed. stako reads the current range when it allocates (`/proc/sys/net/ipv4/ip_local_port_range` on Linux, the `net.inet.ip.portrange.first` and `.last` sysctls on macOS) and never leases a block that overlaps it. If the pool and the range overlap, `stako ls` and `stako validate` say so and suggest a different pool.
 
-**Programs that are already listening.** Before leasing a block, stako tries binding every port in it on `127.0.0.1`, `::1` and `0.0.0.0`, and skips the whole block if any port is taken. This catches anything running at that moment, including ports published by Docker containers that aren't stako's.
+**Programs that are already listening.** Before leasing a block, stako tries binding every port in it on `127.0.0.1`, `::1` and `0.0.0.0`, and skips the whole block if any port is taken. A machine without IPv6 doesn't count as `::1` being taken. This catches anything running at that moment, including ports published by Docker containers that aren't stako's.
 
 **Programs that listen later, or on fixed well-known ports.** A program that starts after a block was leased can still take one of its ports. The common culprits are known, so some ports are excluded from every block:
 
@@ -161,6 +163,8 @@ pool = "20000-32767"          # must not overlap the ephemeral range
 exclude = [24800, "28000-28010"]  # ports or ranges never leased
 ```
 
+The pool must hold at least one block of 100 ports. Exclusions are port numbers or `"A-B"` strings. Unknown keys are errors. If the ephemeral range can't be read, stako assumes the platform default.
+
 Changing the pool only affects stacks started afterwards.
 
 ### Lifecycle of `stako up`
@@ -181,7 +185,7 @@ If `up` is interrupted, it stops whatever it has started and releases the lease 
 ### Supervisor
 
 - **Host processes** start in their own process group. Stopping sends the service's stop signal to the group, then `SIGKILL` after its timeout.
-- **Process records.** Every process group the supervisor starts is written to `processes.json` with the process's start time and the machine's boot ID. Cleanup only signals a group whose leader still has the same start time and the machine hasn't rebooted, so a reused process ID is never killed by mistake.
+- **Process records.** Every process group the supervisor starts is written to `processes.json` with its service, the leader's process ID and start time, and the machine's boot ID (on macOS, the boot time from `kern.boottime`). Cleanup only signals a group whose leader still has the same start time and the machine hasn't rebooted, so a reused process ID is never killed by mistake.
 - **Compose services.**
   - Before starting any, the supervisor runs `<compose> create` once for all the stack's selected Compose services, so concurrent starts don't race to create the project's network.
   - Each service then runs attached: `<compose> up --no-deps --no-log-prefix --no-color --exit-code-from <svc> <svc>`.
@@ -211,7 +215,7 @@ If `up` is interrupted, it stops whatever it has started and releases the lease 
 - `owner` comes from `$STAKO_OWNER`, falling back to the OS user. An agent harness sets it once, and every stack the agent starts is tagged.
 - `stop`, `start`, `restart` and `down` on a stack with a different owner need `--force`. The error names the owner and the stack's purpose.
 - `prune` only touches the caller's own stacks unless given `--all-owners`.
-- Every command that targets a stack updates `<stack dir>/last_activity`. It's a separate file, so it doesn't need the registry lock. `stako ls` shows it, and `prune --idle <duration>` removes stacks idle for longer.
+- Every command that targets a stack updates `<stack dir>/last_activity`, an RFC 3339 timestamp written atomically. It's a separate file, so it doesn't need the registry lock. `stako ls` shows it, and `prune --idle <duration>` removes stacks idle for longer.
 
 ## CLI for v0.1
 
@@ -390,6 +394,8 @@ Candidates, ordered by how much they'll matter once v0.1 is in use. We'll reorde
 | 2026-12-16 | `--default-ports` conflicts are checked across every stack on the machine | Two manifests can declare the same port. (Gemini review) |
 | 2026-12-16 | No source comments, enforced by `cargo xtask comments` in CI | Comments drift and nothing checks them; names, types, tests and docs do. The checker is written in Rust so the project needs only the Rust toolchain. |
 | 2026-12-16 | Blocks avoid the OS's ephemeral range as configured, well-known dev ports and user exclusions; a stack never moves to new ports once started | The OS and other programs take ports stako can't predict. Moving a running stack would leave services with stale addresses. |
+| 2026-12-16 | `supervisor.lock` is a `flock` lock handed to the supervisor by descriptor inheritance, and kept out of services | Locks on the open file survive `exec` and are released only when every copy closes, so `up` can hand over without a gap, and a service must never hold a copy. (W2) |
+| 2026-12-16 | `registry.json` and `processes.json` carry a format `version` | A newer stako may change them; an older one should refuse rather than misread. (W2) |
 
 ## Status
 
