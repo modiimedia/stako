@@ -423,7 +423,7 @@ Candidates, ordered by how much they'll matter once v0.1 is in use. We'll reorde
 | W1 Manifest | done | [#3](https://github.com/modiimedia/stako/pull/3) |
 | W2 State and ports | done | [#2](https://github.com/modiimedia/stako/pull/2) |
 | W3 Supervisor | done | [#4](https://github.com/modiimedia/stako/pull/4) |
-| W4 Compose driver | in progress | — |
+| W4 Compose driver | done | [#5](https://github.com/modiimedia/stako/pull/5) |
 | W5 CLI | in progress | — |
 | W6 Builds and artifacts | not started | — |
 | W7 Validation | not started | — |
