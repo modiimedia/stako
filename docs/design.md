@@ -387,9 +387,9 @@ Candidates, ordered by how much they'll matter once v0.1 is in use. We'll reorde
 
 | Workstream | State | Pull request |
 |---|---|---|
-| W0 Scaffolding | in progress | — |
-| W1 Manifest | not started | — |
-| W2 State and ports | not started | — |
+| W0 Scaffolding | done | [#1](https://github.com/modiimedia/stako/pull/1) |
+| W1 Manifest | in progress | — |
+| W2 State and ports | in progress | — |
 | W3 Supervisor | not started | — |
 | W4 Compose driver | not started | — |
 | W5 CLI | not started | — |
