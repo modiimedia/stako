@@ -103,6 +103,25 @@ run-x8p2       agent:sess-c3d4    running    40s   0.9G   e2e shard 3
 shopfront      alice              healthy    2m    1.0G   —
 ```
 
+## What about VMs or cloud environments?
+
+Giving each agent its own VM or cloud environment isolates agents from each other and from you. It doesn't isolate stacks *within* an environment, and agents often need more than one stack:
+
+- **Comparing changes.** Run the base branch and the changed branch side by side, then run the same requests, tests or benchmarks against both.
+- **Parallel tests.** Split an end-to-end suite into shards, each with its own fresh stack.
+- **Throwaway stacks.** Run unit tests against a clean stack with `stako run --rm` while a long-lived stack keeps running.
+
+The two layers work together: a VM keeps one agent's work apart from everyone else's, and stako keeps stacks apart inside it.
+
+```bash
+# inside one agent's environment, with two checkouts of the repo
+(cd ~/src/base    && stako up --name base    --purpose "master, for comparison")
+(cd ~/src/feature && stako up --name feature --purpose "PR branch")
+
+stako base    exec -- cargo bench -p api
+stako feature exec -- cargo bench -p api
+```
+
 ## Non-goals
 
 - **Not an orchestrator.** stako runs stacks on one machine. It doesn't schedule across machines or replace Kubernetes in production.
