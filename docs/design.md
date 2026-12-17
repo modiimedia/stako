@@ -360,17 +360,17 @@ We record:
 
 ### Measurements
 
-`examples/shopfront` (Postgres, Redis, a migration, an API and a worker, debug builds already built), from `cargo xtask scenarios`:
+`examples/shopfront` (Postgres, Redis, a migration, an API and a worker, debug builds already built), from `cargo xtask scenarios`. Linux is CI's `ubuntu-latest` runner with the official `postgres:16` and `redis:7` images.
 
-| | Linux x86_64, 2 cores | macOS |
+| | Linux x86_64 (CI) | macOS |
 |---|---|---|
-| Full stack, `up` to ready | 3.2 s | not yet measured |
-| `test` profile (Postgres, Redis, migration), `up` to ready | 2.5 s | not yet measured |
-| Four parallel `stako run --profile test -- cargo test` | 9.9 s | not yet measured |
-| `out=$(stako up --json)` returned | 3.5 s | not yet measured |
-| Memory per stack: processes, containers | 128 MiB: 89 MiB, 39 MiB | not yet measured |
+| Full stack, `up` to ready, first stack of the run | 8.0 s | not yet measured |
+| `test` profile (Postgres, Redis, migration), `up` to ready | 2.4 s | not yet measured |
+| Four parallel `stako run --profile test -- cargo test` | 7.8 s | not yet measured |
+| `out=$(stako up --json)` returned | 6.1 s | not yet measured |
+| Memory per stack: processes, containers | 115 MiB: 83 MiB, 32 MiB | not yet measured |
 
-The Linux figures come from a sandbox whose `postgres:16` and `redis:7` images were small stand-ins built from Ubuntu's packages, so container memory there is lower than with the official images. In a full run, scenario 7 takes longer, because scenarios 2 and 6 build the example from other checkouts into the shared `target` and it is rebuilt. How many stacks fit on a machine waits for a real project.
+The first stack of a run includes creating the Postgres volume and initialising the database; later stacks of the same images start faster. In a full run, scenario 7 includes rebuilding the example, because scenarios 2 and 6 build it from other checkouts into the shared `target`; run alone, it returned in 3.5 s in a 2-core sandbox. How many stacks fit on a machine waits for a real project.
 
 ## Risks and open questions
 
