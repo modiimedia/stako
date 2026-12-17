@@ -24,10 +24,12 @@ stako gives every stack its own identity, and derives everything the stack uses 
 Download the binary for your platform from the [latest release](https://github.com/modiimedia/stako/releases/latest), or build it with Cargo:
 
 ```bash
-cargo install --locked --git https://github.com/modiimedia/stako stako-cli
+cargo install --locked --git https://github.com/modiimedia/stako --tag v0.1.0 stako-cli
 ```
 
 Either way you get one `stako` binary. stako runs on macOS and Linux. Services that run in containers need Docker with Compose v2 (`docker compose`).
+
+The macOS binaries aren't signed or notarized yet. If you download one with a browser, macOS refuses to open it until you remove the quarantine flag: `xattr -d com.apple.quarantine ./stako`. Downloads with `curl` aren't flagged.
 
 ## Ideas
 
@@ -146,7 +148,7 @@ stako feature exec -- cargo bench -p api
 
 - **Not an orchestrator.** stako runs stacks on one machine. It doesn't schedule across machines or replace Kubernetes in production.
 - **No opinions about where stacks come from.** Worktrees, separate clones or test runners are all the same to stako.
-- **No build cache isolation.** Builds are yours to run and share; stako only pins what a stack runs.
+- **No build cache isolation.** Builds are yours to run; stako only pins what a stack runs. Give each checkout its own build directory: two checkouts sharing one, such as a shared `CARGO_TARGET_DIR`, can pin each other's builds.
 
 ## License
 

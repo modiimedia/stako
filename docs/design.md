@@ -296,12 +296,12 @@ crates/
   stako-supervisor/   driver trait, run driver, health checks, ordering, logs, socket API
     src/drivers/compose.rs   the Compose driver
   stako-cli/          the `stako` binary: argument parsing, commands, output
-xtask/                repo tooling, starting with the comment checker (`cargo xtask comments`)
+xtask/                repo tooling: the comment checker (`cargo xtask comments`) and the validation scenarios (`cargo xtask scenarios`)
 examples/
   shopfront/          a small runnable stack used by the end-to-end tests
-tests/
-  e2e/                scenario tests that run the real binary
 ```
+
+Each crate keeps its integration tests in its own `tests/`; the end-to-end tests that run the real binary are in `crates/stako-cli/tests/e2e/`.
 
 ### No source comments
 
@@ -337,13 +337,13 @@ Each workstream is sized for one agent and ends in a pull request to `master`. T
 | W4 | **Compose driver.** `up --no-start` before start, attached runs with the flags above, `stop -t`, `down -v` by project, environment for every Compose command, cleanup after a crash or a deleted source directory. Works through the driver trait, with no CLI changes. | W3 | Two stacks from `examples/shopfront` run Postgres side by side, and a row written in one isn't visible in the other. A stack whose supervisor was killed, and whose source directory was deleted, is fully removed by `prune`. |
 | W5 | **CLI.** Every command in [CLI for v0.1](#cli-for-v01) except rebuilding: name resolution and `$STAKO_STACK`, the wrong-order hint, owners, labels and `--force`, `--json`, `exec`, `env` quoting, `run` with signal forwarding and guaranteed removal, `logs` from disk, `ls`, `prune` with its ownership rule. | W3 | End-to-end tests for every command pass against stacks of host processes. |
 | W6 | **Builds and artifacts.** Running each distinct build once before leasing, numbered artifact copies with copy-on-write and permissions kept, removing old copies, and `restart` rebuilding by default. | W5 | A build in one checkout never changes another stack's binary, even after a crash restart. A broken build leaves the running service untouched. `--no-rebuild` keeps the same copy. Two services sharing a build command run it once. |
-| W7 | **Validation.** The scenarios below with `examples/shopfront`, automated as `cargo xtask scenarios`, the measurements, docs updated to match what was built, and a first release: GitHub release binaries and `cargo install`. | W4, W6 | Every scenario passes on Linux and macOS, and the measurements are recorded in this document. |
+| W7 | **Validation.** The scenarios below with `examples/shopfront`, automated as `cargo xtask scenarios`, the measurements, docs updated to match what was built, and a first release: GitHub release binaries and `cargo install --git`. | W4, W6 | Every scenario passes on Linux and macOS, and the measurements are recorded in this document. |
 
 W1 and W2 run at the same time after W0. W4 and W5 run at the same time after W3. W4 only adds a driver behind the shared trait, so the two don't touch the same files.
 
 ## Proving it works
 
-v0.1 is done when these scenarios work on both Linux and macOS with `examples/shopfront`. `cargo xtask scenarios` runs all seven against it with the real binary and Docker, in a temporary `STAKO_HOME`; CI runs it on Linux, and on macOS it is run by hand. A real multi-service project follows after v0.1.
+v0.1 is done when these scenarios work on both Linux and macOS with `examples/shopfront`. `cargo xtask scenarios` runs all seven against it with the real binary and Docker, in a temporary `STAKO_HOME`; CI runs it on Linux, and on macOS it is run by hand. It needs Docker but none of the usual ports: scenario 1's default stack runs from a copy of the example that declares 14000, 15432 and 16379 instead of 4000, 5432 and 6379. A real multi-service project follows after v0.1.
 
 1. **Two agents and a person.** A person runs the default stack. Two agents, each with its own `STAKO_OWNER`, start their own stacks and run tests and requests against them. No stack sees another's data, ports, logs or binaries.
 2. **Comparing two checkouts.** One agent starts a stack from a base checkout and one from a changed checkout, then runs the same benchmark against both.
@@ -356,21 +356,21 @@ v0.1 is done when these scenarios work on both Linux and macOS with `examples/sh
 We record:
 - the time from `up` to ready, for the full stack and for a test profile
 - memory per stack
-- how many stacks fit comfortably on a typical developer machine on each platform
+- how many stacks fit comfortably on a typical developer machine on each platform, which waits for the real project after v0.1
 
 ### Measurements
 
-`examples/shopfront` (Postgres, Redis, a migration, an API and a worker, debug builds already built), from `cargo xtask scenarios`. Linux is CI's `ubuntu-latest` runner with the official `postgres:16` and `redis:7` images.
+`examples/shopfront` (Postgres, Redis, a migration, an API and a worker, debug builds already built), from `cargo xtask scenarios`, with the official `postgres:16` and `redis:7` images. Linux is CI's `ubuntu-latest` runner. macOS is an M3 Pro (11 cores, 18 GiB) with Docker Desktop 29.9 and an 8 GiB VM, run on 2026-12-17 alongside another project's Compose stack.
 
 | | Linux x86_64 (CI) | macOS |
 |---|---|---|
-| Full stack, `up` to ready, first stack of the run | 8.0 s | not yet measured |
-| `test` profile (Postgres, Redis, migration), `up` to ready | 2.4 s | not yet measured |
-| Four parallel `stako run --profile test -- cargo test` | 7.8 s | not yet measured |
-| `out=$(stako up --json)` returned | 6.1 s | not yet measured |
-| Memory per stack: processes, containers | 115 MiB: 83 MiB, 32 MiB | not yet measured |
+| Full stack, `up` to ready, first stack of the run | 8.0 s | 2.6 s |
+| `test` profile (Postgres, Redis, migration), `up` to ready | 2.4 s | 1.5 s |
+| Four parallel `stako run --profile test -- cargo test` | 7.8 s | 6.0 s |
+| `out=$(stako up --json)` returned | 6.1 s | 2.3 s |
+| Memory per stack: processes, containers | 115 MiB: 83 MiB, 32 MiB | 121 MiB: 83 MiB, 38 MiB |
 
-The first stack of a run includes creating the Postgres volume and initialising the database; later stacks of the same images start faster. In a full run, scenario 7 includes rebuilding the example, because scenarios 2 and 6 build it from other checkouts into the shared `target`; run alone, it returned in 3.5 s in a 2-core sandbox. How many stacks fit on a machine waits for a real project.
+The first stack of a run includes creating the Postgres volume and initialising the database; later stacks of the same images start faster. The Linux figures come from the run before copied checkouts got their own `target`, when scenario 7 also rebuilt the example; they are replaced by the next CI run's. Memory counts the supervisor and each service's leader process (two attached `docker compose up` clients, the API and the worker), plus `docker stats` for the containers; children of a leader aren't counted. How many stacks fit on a machine waits for a real project.
 
 ## Risks and open questions
 
@@ -378,13 +378,13 @@ The first stack of a run includes creating the Postgres volume and initialising 
 |---|---|
 | Docker Desktop runs every container in one VM with a fixed memory limit, which may cap stacks per Mac well below the machine's RAM. | Measure it with the real project. Document the setting. Try lighter backends such as OrbStack or Colima. |
 | A program can take a leased port after the lease, even with the checks above. | Report which port and which process. `up` again leases a different block. Watch for repeat offenders in real use and add them to the built-in exclusions. |
-| Many stacks building at once wait on each other's build locks (for example cargo's). | Accept it for v0.1: it costs time, not correctness. |
+| Many stacks of one checkout building at once wait on its build lock (for example cargo's). | Accept it for v0.1: it costs time, not correctness. Checkouts that share a build directory are a correctness risk; see the next rows. |
 | Browsers share cookies across ports on `localhost`, so logging in to one stack can log you out of another. | Out of scope for v0.1. Per-stack hostnames are the planned fix. |
 | On macOS, `localhost` can resolve to `::1` first and stall clients of IPv4-only services. | Use `127.0.0.1` in examples and docs. |
 | Compose's flags and output differ between Docker Compose, Podman Compose and nerdctl. | v0.1 tests only Docker Compose. Others are best effort. |
 | Docker's default address pool allows about 31 networks, and each stack's Compose project takes one. | Document it. If the real project hits it, add a check to `validate` or a `doctor` command. |
-| Two checkouts sharing one Cargo `target` directory: Cargo gives a workspace crate the same build hash wherever it is, and decides freshness by modification times, so an edit made before the other checkout's build can be taken as already built. | It's Cargo's behaviour, not stako's, and separate `target` directories avoid it. Document it. The scenarios edit a checkout only after the other's stack is up. |
-| In a container whose first process doesn't reap orphans, services of a crashed stack stay zombies after `SIGTERM`, so cleanup waits out the stop timeout, sends `SIGKILL`, and reports them as killed rather than stopped. | They are still removed. Treat a zombie leader as gone in `stop_leftover_processes`, after v0.1. |
+| Two checkouts sharing one build directory, such as a Cargo `target` through a shared `CARGO_TARGET_DIR`: Cargo gives a workspace crate the same build hash wherever it is, and decides freshness by modification times, so one checkout's build can be taken as the other's. Two `up`s at once can also each copy what the other just built, between the build and the copy. On macOS, copies made with `std::fs::copy` or `cp -c` keep their modification times, which makes the first case likelier. | stako can't see what a build tool shares. Documented in `manifest.md` and the README: give each checkout its own build directory. The scenarios give copied checkouts fresh modification times and their own `target`, shared between the copies, and edit a checkout only after the other's stack is up. |
+| In a container whose first process doesn't reap orphans, services of a crashed stack stay zombies after `SIGTERM`, so cleanup waits out the stop timeout, sends `SIGKILL`, and reports them as killed rather than stopped. | They are still removed. After v0.1, treat a process group as stopped when no live process is left in it (scanning `/proc` on Linux, `proc_listpgrppids` on macOS), not merely when its leader is a zombie: a zombie leader's group can still hold live children, which still need `SIGKILL`. Scenario 4 checks services with `kill -0`, which succeeds on zombies, so it fails in such containers too. |
 
 ## After v0.1
 
@@ -465,6 +465,11 @@ Candidates, ordered by how much they'll matter once v0.1 is in use. We'll reorde
 | 2026-12-17 | The scenarios are a program, `cargo xtask scenarios`, run in CI on Linux, not a checklist run by hand | They need to pass again on every change, on both platforms, and the measurements come out of the same run. macOS runs them by hand until a runner with Docker is set up. |
 | 2026-12-17 | The shopfront API queues each new item in Redis, and the worker marks it in Postgres with its stack's name | The isolation scenarios then catch a stack reaching another's database, Redis or worker, which ports alone wouldn't show. |
 | 2026-12-17 | Releases come from `v*` tags: static Linux (musl) and macOS binaries for x86_64 and arm64, attached to a draft GitHub release; `cargo install --git … stako-cli` builds from source | A draft lets a person read it before publishing. The crate is `stako-cli` with a `stako` binary, as `sqlx-cli` does. Publishing to crates.io needs the four crates published in order and can't be undone, so it waits for a decision. |
+| 2026-12-17 | Scenario 1's default stack runs from a copy of the example that declares 14000, 15432 and 16379 | The scenarios then run on a machine where another project's Postgres or Redis holds 5432 or 6379, as on the first macOS run, and still check that `--default-ports` uses exactly the declared ports. |
+| 2026-12-17 | The scenarios give copied checkouts fresh modification times and their own `target` directory, shared between the copies; every build the harness starts gets `CARGO_TARGET_DIR` set to its checkout's `target` | On macOS `std::fs::copy` keeps modification times, so Cargo took a fresh copy as already built and scenario 6 started its first stack on the binary scenario 2 had built; on Linux copies are always newer, so CI couldn't see it. Building the copies into the repository's `target` also left it holding builds of other source. Setting `CARGO_TARGET_DIR` explicitly makes the run independent of the caller's own setting. (macOS run, Gemini review) |
+| 2026-12-17 | The scenarios check that `down` and `prune` remove each stack's Compose network as well as its containers and volumes | Docker's default address pool allows about 31 networks, so a leaked one is a real cost. (Gemini review) |
+| 2026-12-17 | The release workflow can also be started by hand, which builds and checks all four targets without making a release; native binaries must run `--version`, and Linux binaries must be static | The first release shouldn't be the first time the musl and cross-compiled builds run. (Gemini review) |
+| 2026-12-17 | The README installs with `--tag v0.1.0` and says how to clear macOS's quarantine flag from a browser download | Without a tag, `cargo install --git` builds whatever `master` holds. The macOS binaries aren't signed or notarized in v0.1. (Gemini review) |
 | 2026-12-17 | CI jobs time out after 30 minutes | Run 35 on `master` hung for 47 minutes until GitHub lost its runner; the same commit's checks take under 2 minutes. |
 
 ## Status
@@ -478,6 +483,8 @@ Candidates, ordered by how much they'll matter once v0.1 is in use. We'll reorde
 | W4 Compose driver | done | [#5](https://github.com/modiimedia/stako/pull/5) |
 | W5 CLI | done | [#6](https://github.com/modiimedia/stako/pull/6) |
 | W6 Builds and artifacts | done | [#7](https://github.com/modiimedia/stako/pull/7) |
-| W7 Validation | in review: every scenario passes on Linux; macOS still to run by hand | [#8](https://github.com/modiimedia/stako/pull/8) |
+| W7 Validation | in review: every scenario passes on Linux and macOS | [#8](https://github.com/modiimedia/stako/pull/8) |
 
 **Reviews:** the first draft of this document had a second-opinion review from Gemini on 2026-12-16. Every one of its 24 findings led to a change, some in a different form than suggested. The decision log marks the larger ones.
+
+W7's changes to this document had a second-opinion review from Gemini on 2026-12-17, with seven findings. These led to changes: macOS had never run the scenarios (they now pass there), copied checkouts dirtied the shared `target` and skewed scenario 7, the planned fix for zombie leaders would have skipped live children, Docker networks weren't checked, the release workflow had never built its targets, and the install instructions had gaps. These were kept as they were: validating with `examples/shopfront` alone, a decision taken on purpose; the name of a future crates.io package, which waits for the crates.io decision; and the CI timeout, because run 35 was a GitHub runner losing contact. Splitting the memory figure into Compose clients and application processes is left for the real project.

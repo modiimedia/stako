@@ -20,6 +20,7 @@ pub struct World {
     pub stako: PathBuf,
     pub home: PathBuf,
     pub scratch: PathBuf,
+    pub copies_target: PathBuf,
     pub measurements: Vec<(String, String)>,
 }
 
@@ -76,6 +77,7 @@ impl World {
         command
             .args(args)
             .current_dir(cwd)
+            .env("CARGO_TARGET_DIR", checkout_target(cwd))
             .env("STAKO_HOME", &self.home)
             .env_remove("STAKO_STACK")
             .env_remove("STAKO_STACK_ID")
@@ -159,6 +161,13 @@ impl World {
             let _ = self.stako(Owner::Person, &[&stack.name, "down", "--force"]);
         }
     }
+}
+
+pub fn checkout_target(dir: &Path) -> PathBuf {
+    dir.ancestors()
+        .find(|ancestor| ancestor.join("Cargo.lock").is_file())
+        .unwrap_or(dir)
+        .join("target")
 }
 
 pub fn spawn_capturing(mut command: Command) -> Result<Child> {
@@ -268,6 +277,11 @@ pub fn compose_containers(stack_id: &str) -> Result<BTreeSet<String>> {
 pub fn compose_volumes(stack_id: &str) -> Result<BTreeSet<String>> {
     let filter = format!("label=com.docker.compose.project=stako-{stack_id}");
     docker_lines(&["volume", "ls", "-q", "--filter", &filter])
+}
+
+pub fn compose_networks(stack_id: &str) -> Result<BTreeSet<String>> {
+    let filter = format!("label=com.docker.compose.project=stako-{stack_id}");
+    docker_lines(&["network", "ls", "-q", "--filter", &filter])
 }
 
 pub fn process_exists(pid: u32) -> bool {
@@ -382,7 +396,7 @@ fn dechunk(mut rest: &str) -> String {
     body
 }
 
-pub fn copy_checkout(root: &Path, to: &Path) -> Result {
+pub fn copy_checkout(root: &Path, to: &Path, target: &Path) -> Result {
     let listing = Command::new("git")
         .args([
             "ls-files",
@@ -417,9 +431,15 @@ pub fn copy_checkout(root: &Path, to: &Path) -> Result {
         } else {
             std::fs::copy(&from, &target)
                 .map_err(|error| format!("cannot copy {}: {error}", from.display()))?;
+            std::fs::File::options()
+                .write(true)
+                .open(&target)
+                .and_then(|file| file.set_modified(std::time::SystemTime::now()))
+                .map_err(|error| format!("cannot touch {}: {error}", target.display()))?;
         }
     }
-    std::os::unix::fs::symlink(root.join("target"), to.join("target"))
+    std::fs::create_dir_all(target).map_err(|error| error.to_string())?;
+    std::os::unix::fs::symlink(target, to.join("target"))
         .map_err(|error| format!("cannot link the shared target directory: {error}"))
 }
 

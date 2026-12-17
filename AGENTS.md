@@ -28,7 +28,7 @@ cargo test --workspace
 cargo xtask comments
 ```
 
-Changes to the supervisor, the CLI or `examples/shopfront` should also pass the validation scenarios. They need Docker and the free ports 4000, 5432 and 6379, and CI runs them on Linux:
+Changes to the supervisor, the CLI or `examples/shopfront` should also pass the validation scenarios. They need Docker. CI runs them on Linux; on macOS, run them by hand:
 
 ```bash
 cargo xtask scenarios

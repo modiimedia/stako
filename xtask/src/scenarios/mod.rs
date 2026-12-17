@@ -9,16 +9,23 @@ use stako_cli::output::{PruneOutput, RemovalReason, UpOutput};
 use stako_state::StackState;
 
 use world::{
-    Owner, Result, World, compose_containers, compose_volumes, container_memory_kib, copy_checkout,
-    docker_lines, ensure, eventually, executable_of, http, process_exists, resident_kib, run_tool,
-    spawn_capturing, wait_capturing,
+    Owner, Result, World, checkout_target, compose_containers, compose_networks, compose_volumes,
+    container_memory_kib, copy_checkout, docker_lines, ensure, eventually, executable_of, http,
+    process_exists, resident_kib, run_tool, spawn_capturing, wait_capturing,
 };
 
 pub const USAGE: &str = "usage: cargo xtask scenarios [NUMBER...]
 
 Runs the v0.1 validation scenarios from docs/design.md against examples/shopfront,
 with the real stako binary, Docker and a temporary STAKO_HOME. With numbers, runs
-only those scenarios. Prints the measurements at the end.";
+only those scenarios. Prints the measurements at the end.
+
+The default stack of scenario 1 runs from a copy of the example whose declared
+ports are 14000, 15432 and 16379, so the usual 4000, 5432 and 6379 can stay in
+use. Copied checkouts build into their own shared target directory, never the
+repository's.";
+
+const DEFAULT_PORTS: [(u16, u16); 3] = [(4000, 14000), (5432, 15432), (6379, 16379)];
 
 type Scenario = fn(&mut World) -> Result;
 
@@ -125,9 +132,10 @@ fn prepare() -> Result<World> {
             "--no-run",
         ][..],
     ] {
-        let status = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
+        let status = Command::new(cargo())
             .args(args)
             .current_dir(&root)
+            .env("CARGO_TARGET_DIR", checkout_target(&root))
             .status()
             .map_err(|error| format!("cannot run cargo: {error}"))?;
         ensure(status.success(), || {
@@ -139,12 +147,42 @@ fn prepare() -> Result<World> {
     std::fs::create_dir_all(&home).map_err(|error| error.to_string())?;
     let scratch = scratch.canonicalize().map_err(|error| error.to_string())?;
     Ok(World {
-        stako: root.join("target/debug/stako"),
+        stako: checkout_target(&root).join("debug/stako"),
         home: scratch.join("home"),
+        copies_target: scratch.join("target"),
         scratch,
         root,
         measurements: Vec::new(),
     })
+}
+
+fn cargo() -> String {
+    std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned())
+}
+
+fn build_example(checkout: &Path) -> Result {
+    let status = Command::new(cargo())
+        .args(["build", "-q", "-p", "shopfront", "--bins"])
+        .current_dir(checkout)
+        .env("CARGO_TARGET_DIR", checkout_target(checkout))
+        .status()
+        .map_err(|error| format!("cannot run cargo: {error}"))?;
+    ensure(status.success(), || {
+        format!("cargo build failed in {}", checkout.display())
+    })
+}
+
+fn move_declared_ports(checkout: &Path) -> Result {
+    let manifest = checkout.join("examples/shopfront/stako.yaml");
+    let mut text = std::fs::read_to_string(&manifest).map_err(|error| error.to_string())?;
+    for (usual, moved) in DEFAULT_PORTS {
+        let line = format!("    port: {usual}\n");
+        ensure(text.matches(&line).count() == 1, || {
+            format!("shopfront's stako.yaml should declare port {usual} once")
+        })?;
+        text = text.replace(&line, &format!("    port: {moved}\n"));
+    }
+    std::fs::write(&manifest, text).map_err(|error| error.to_string())
 }
 
 fn api_url(up: &UpOutput) -> Result<String> {
@@ -232,9 +270,16 @@ fn canonical(path: &Path) -> PathBuf {
 }
 
 fn two_agents_and_a_person(world: &mut World) -> Result {
+    let dir = world.scratch.join("default-ports");
+    let _ = std::fs::remove_dir_all(&dir);
+    copy_checkout(&world.root, &dir, &world.copies_target)?;
+    move_declared_ports(&dir)?;
+    build_example(&dir)?;
+    let shop = dir.join("examples/shopfront");
     let started = Instant::now();
-    let person = world.up(
+    let (person, _) = world.up_in(
         Owner::Person,
+        &shop,
         &[
             "--default-ports",
             "--name",
@@ -243,20 +288,23 @@ fn two_agents_and_a_person(world: &mut World) -> Result {
             "day-to-day work",
         ],
     )?;
+    let expected: BTreeSet<u16> = DEFAULT_PORTS.iter().map(|(_, moved)| *moved).collect();
     world.record(
         "full stack, up to ready",
         format!("{:.1}s", started.elapsed().as_secs_f64()),
     );
     let declared: BTreeSet<u16> = person.ports.iter().map(|port| port.port).collect();
-    ensure(declared == BTreeSet::from([4000, 5432, 6379]), || {
+    ensure(declared == expected, || {
         format!("the default stack should use the declared ports, got {declared:?}")
     })?;
-    let a = world.up(
+    let (a, _) = world.up_in(
         Owner::Named("agent-a"),
+        &shop,
         &["--name", "agent-a", "--purpose", "fix the checkout bug"],
     )?;
-    let b = world.up(
+    let (b, _) = world.up_in(
         Owner::Named("agent-b"),
+        &shop,
         &[
             "--name",
             "agent-b",
@@ -387,6 +435,9 @@ fn two_agents_and_a_person(world: &mut World) -> Result {
         ensure(compose_volumes(&stack.id)?.is_empty(), || {
             format!("{}'s volumes survived `down`", stack.name)
         })?;
+        ensure(compose_networks(&stack.id)?.is_empty(), || {
+            format!("{}'s network survived `down`", stack.name)
+        })?;
     }
     Ok(())
 }
@@ -410,7 +461,7 @@ fn checkouts(world: &World, names: [&str; 2]) -> Result<[PathBuf; 2]> {
     let make = |name: &str| -> Result<PathBuf> {
         let dir = world.scratch.join(name);
         let _ = std::fs::remove_dir_all(&dir);
-        copy_checkout(&world.root, &dir)?;
+        copy_checkout(&world.root, &dir, &world.copies_target)?;
         Ok(dir)
     };
     Ok([make(names[0])?, make(names[1])?])
@@ -464,9 +515,18 @@ fn stako_projects() -> Result<BTreeSet<String>> {
         "--format",
         "{{.Label \"com.docker.compose.project\"}}",
     ])?;
+    let networks = docker_lines(&[
+        "network",
+        "ls",
+        "--filter",
+        "label=com.docker.compose.project",
+        "--format",
+        "{{.Label \"com.docker.compose.project\"}}",
+    ])?;
     Ok(containers
         .into_iter()
         .chain(volumes)
+        .chain(networks)
         .filter(|project| project.starts_with("stako-"))
         .collect())
 }
@@ -585,6 +645,9 @@ fn crash_and_cleanup(world: &mut World) -> Result {
     })?;
     ensure(compose_volumes(&up.id)?.is_empty(), || {
         "volumes survived prune".to_owned()
+    })?;
+    ensure(compose_networks(&up.id)?.is_empty(), || {
+        "the network survived prune".to_owned()
     })?;
     ensure(world.list()?.is_empty(), || {
         "doomed is still listed".to_owned()

@@ -3,6 +3,7 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -19,17 +20,22 @@ jobs:
         include:
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
+            native: true
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
+            native: true
           - target: x86_64-apple-darwin
             os: macos-latest
+            native: false
           - target: aarch64-apple-darwin
             os: macos-latest
+            native: true
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - name: Check the tag matches the crate version
+        if: github.ref_type == 'tag'
         shell: bash
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
@@ -45,6 +51,12 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Build
         run: cargo build --release --locked -p stako-cli --target ${{ matrix.target }}
+      - name: Check the binary runs
+        if: matrix.native
+        run: target/${{ matrix.target }}/release/stako --version
+      - name: Check the binary is static
+        if: runner.os == 'Linux'
+        run: file target/${{ matrix.target }}/release/stako | grep -E 'statically linked|static-pie linked'
       - name: Package
         shell: bash
         run: |
@@ -65,6 +77,7 @@ jobs:
 
   release:
     name: Draft GitHub release
+    if: github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-latest
     permissions:
