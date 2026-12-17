@@ -364,13 +364,13 @@ We record:
 
 | | Linux x86_64 (CI) | macOS |
 |---|---|---|
-| Full stack, `up` to ready, first stack of the run | 8.0 s | 2.6 s |
-| `test` profile (Postgres, Redis, migration), `up` to ready | 2.4 s | 1.5 s |
-| Four parallel `stako run --profile test -- cargo test` | 7.8 s | 6.0 s |
-| `out=$(stako up --json)` returned | 6.1 s | 2.3 s |
-| Memory per stack: processes, containers | 115 MiB: 83 MiB, 32 MiB | 121 MiB: 83 MiB, 38 MiB |
+| Full stack, `up` to ready, first stack of the run | 4.8 s | 2.6 s |
+| `test` profile (Postgres, Redis, migration), `up` to ready | 1.3 s | 1.5 s |
+| Four parallel `stako run --profile test -- cargo test` | 5.4 s | 6.0 s |
+| `out=$(stako up --json)` returned | 2.1 s | 2.3 s |
+| Memory per stack: processes, containers | 113 MiB: 82 MiB, 32 MiB | 121 MiB: 83 MiB, 38 MiB |
 
-The first stack of a run includes creating the Postgres volume and initialising the database; later stacks of the same images start faster. The Linux figures come from the run before copied checkouts got their own `target`, when scenario 7 also rebuilt the example; they are replaced by the next CI run's. Memory counts the supervisor and each service's leader process (two attached `docker compose up` clients, the API and the worker), plus `docker stats` for the containers; children of a leader aren't counted. How many stacks fit on a machine waits for a real project.
+The first stack of a run includes creating the Postgres volume and initialising the database; later stacks of the same images start faster. Linux is [CI run 50180303681](https://github.com/modiimedia/stako/actions/runs/50180303681). Before copied checkouts got their own `target`, scenario 7 also rebuilt the example and took 6.1 s on Linux. Memory counts the supervisor and each service's leader process (two attached `docker compose up` clients, the API and the worker), plus `docker stats` for the containers; children of a leader aren't counted. How many stacks fit on a machine waits for a real project.
 
 ## Risks and open questions
 
