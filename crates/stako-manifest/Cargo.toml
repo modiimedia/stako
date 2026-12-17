@@ -1,10 +1,11 @@
 [package]
 name = "stako-manifest"
+description = "The stako.yaml manifest: types, loading, validation and templates. Internal to stako; no stable API."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-publish = false
+homepage.workspace = true
 
 [dependencies]
 arri = "0.86"

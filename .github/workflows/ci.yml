@@ -16,6 +16,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -45,3 +46,28 @@ jobs:
         run: cargo test --workspace
       - name: No comments
         run: cargo xtask comments
+
+  scenarios:
+    name: Scenarios (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Pull Compose test images
+        run: |
+          for image in postgres:16 redis:7; do
+            for attempt in 1 2 3 4 5; do
+              if docker pull "mirror.gcr.io/library/$image"; then
+                break
+              fi
+              if [ "$attempt" = 5 ]; then
+                exit 1
+              fi
+              sleep 15
+            done
+            docker tag "mirror.gcr.io/library/$image" "$image"
+          done
+      - name: Validation scenarios
+        run: cargo xtask scenarios

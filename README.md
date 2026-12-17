@@ -2,7 +2,7 @@
 
 **Run many isolated copies of a dev stack on one machine, without port or data conflicts.**
 
-> **Status: design stage.** Nothing here is usable yet. This README describes what stako is meant to become.
+> **Status: v0.1, early.** The core loop works on macOS and Linux: declare, start, use, stop and clean up isolated stacks. Expect rough edges, and please [open an issue](https://github.com/modiimedia/stako/issues) when you hit one.
 
 *Stako* is Esperanto for "stack".
 
@@ -18,6 +18,16 @@ When two stacks share a machine, they collide in more places than ports:
 - **Binaries.** A rebuild for one stack swaps the binary under another.
 
 stako gives every stack its own identity, and derives everything the stack uses from it: ports, container project names, data volumes, sockets, paths and the processes it runs.
+
+## Install
+
+Download the binary for your platform from the [latest release](https://github.com/modiimedia/stako/releases/latest), or build it with Cargo:
+
+```bash
+cargo install --locked --git https://github.com/modiimedia/stako stako-cli
+```
+
+Either way you get one `stako` binary. stako runs on macOS and Linux. Services that run in containers need Docker with Compose v2 (`docker compose`).
 
 ## Ideas
 
@@ -128,8 +138,8 @@ stako feature exec -- cargo bench -p api
 
 ## Docs
 
-- [The manifest (`stako.yaml`)](docs/manifest.md), draft schema
-- [Example: shopfront](examples/shopfront/)
+- [The manifest (`stako.yaml`)](docs/manifest.md)
+- [Example: shopfront](examples/shopfront/), a runnable stack with Postgres, Redis, a migration, an API and a worker
 - [Design and plan for v0.1](docs/design.md)
 
 ## Non-goals

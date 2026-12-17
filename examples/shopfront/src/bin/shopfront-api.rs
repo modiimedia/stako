@@ -16,6 +16,7 @@ const PROGRAM: &str = "shopfront-api";
 struct Db {
     url: String,
     client: Mutex<Option<Arc<Client>>>,
+    redis: redis::Client,
 }
 
 impl Db {
@@ -39,24 +40,40 @@ struct NewItem {
 struct Item {
     id: i64,
     name: String,
+    processed_by: Option<String>,
 }
 
-struct DbError(tokio_postgres::Error);
+enum DbError {
+    Postgres(tokio_postgres::Error),
+    Redis(redis::RedisError),
+}
 
 impl From<tokio_postgres::Error> for DbError {
     fn from(error: tokio_postgres::Error) -> Self {
-        DbError(error)
+        DbError::Postgres(error)
+    }
+}
+
+impl From<redis::RedisError> for DbError {
+    fn from(error: redis::RedisError) -> Self {
+        DbError::Redis(error)
     }
 }
 
 impl IntoResponse for DbError {
     fn into_response(self) -> Response {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!("database error: {}\n", shopfront::describe(&self.0)),
-        )
-            .into_response()
+        let message = match self {
+            DbError::Postgres(error) => {
+                format!("database error: {}\n", shopfront::describe(&error))
+            }
+            DbError::Redis(error) => format!("redis error: {}\n", shopfront::describe(&error)),
+        };
+        (StatusCode::SERVICE_UNAVAILABLE, message).into_response()
     }
+}
+
+async fn version() -> String {
+    format!("{}\n", shopfront::VERSION)
 }
 
 async fn healthz(State(db): State<Arc<Db>>) -> Result<&'static str, DbError> {
@@ -68,13 +85,14 @@ async fn list_items(State(db): State<Arc<Db>>) -> Result<Json<Vec<Item>>, DbErro
     let rows = db
         .client()
         .await?
-        .query("SELECT id, name FROM items ORDER BY id", &[])
+        .query("SELECT id, name, processed_by FROM items ORDER BY id", &[])
         .await?;
     let items = rows
         .iter()
         .map(|row| Item {
             id: row.get(0),
             name: row.get(1),
+            processed_by: row.get(2),
         })
         .collect();
     Ok(Json(items))
@@ -92,11 +110,19 @@ async fn create_item(
             &[&new_item.name],
         )
         .await?;
+    let id: i64 = row.get(0);
+    let mut redis = db.redis.get_multiplexed_async_connection().await?;
+    redis::cmd("LPUSH")
+        .arg(shopfront::JOBS_KEY)
+        .arg(id)
+        .query_async::<()>(&mut redis)
+        .await?;
     Ok((
         StatusCode::CREATED,
         Json(Item {
-            id: row.get(0),
+            id,
             name: row.get(1),
+            processed_by: None,
         }),
     ))
 }
@@ -118,9 +144,11 @@ async fn main() -> ExitCode {
     let db = Arc::new(Db {
         url: config.database_url,
         client: Mutex::new(None),
+        redis: config.redis,
     });
     let app = Router::new()
         .route("/healthz", get(healthz))
+        .route("/version", get(version))
         .route("/items", get(list_items).post(create_item))
         .with_state(db);
 

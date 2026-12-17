@@ -5,6 +5,7 @@ mod toml_lexer;
 mod yaml_lexer;
 
 pub mod files;
+pub mod scenarios;
 pub mod strip;
 
 pub const ALLOW_MARKER: &str = "stako-allow-comment";

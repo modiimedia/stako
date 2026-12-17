@@ -2,7 +2,7 @@
 
 > **Living document.** This is the plan for getting stako to a first usable version. It changes as we learn: decisions are recorded in the [decision log](#decision-log), and progress in [Status](#status).
 >
-> Last updated: 2026-12-16
+> Last updated: 2026-12-17
 
 ## Summary
 
@@ -337,13 +337,13 @@ Each workstream is sized for one agent and ends in a pull request to `master`. T
 | W4 | **Compose driver.** `up --no-start` before start, attached runs with the flags above, `stop -t`, `down -v` by project, environment for every Compose command, cleanup after a crash or a deleted source directory. Works through the driver trait, with no CLI changes. | W3 | Two stacks from `examples/shopfront` run Postgres side by side, and a row written in one isn't visible in the other. A stack whose supervisor was killed, and whose source directory was deleted, is fully removed by `prune`. |
 | W5 | **CLI.** Every command in [CLI for v0.1](#cli-for-v01) except rebuilding: name resolution and `$STAKO_STACK`, the wrong-order hint, owners, labels and `--force`, `--json`, `exec`, `env` quoting, `run` with signal forwarding and guaranteed removal, `logs` from disk, `ls`, `prune` with its ownership rule. | W3 | End-to-end tests for every command pass against stacks of host processes. |
 | W6 | **Builds and artifacts.** Running each distinct build once before leasing, numbered artifact copies with copy-on-write and permissions kept, removing old copies, and `restart` rebuilding by default. | W5 | A build in one checkout never changes another stack's binary, even after a crash restart. A broken build leaves the running service untouched. `--no-rebuild` keeps the same copy. Two services sharing a build command run it once. |
-| W7 | **Validation.** The scenarios below with `examples/shopfront` and then with a real project, the measurements, docs updated to match what was built, and a first release. | W4, W6 | Every scenario passes on Linux and macOS, and the measurements are recorded in this document. |
+| W7 | **Validation.** The scenarios below with `examples/shopfront`, automated as `cargo xtask scenarios`, the measurements, docs updated to match what was built, and a first release: GitHub release binaries and `cargo install`. | W4, W6 | Every scenario passes on Linux and macOS, and the measurements are recorded in this document. |
 
 W1 and W2 run at the same time after W0. W4 and W5 run at the same time after W3. W4 only adds a driver behind the shared trait, so the two don't touch the same files.
 
 ## Proving it works
 
-v0.1 is done when these scenarios work on both Linux and macOS, first with `examples/shopfront`, then with one real multi-service project.
+v0.1 is done when these scenarios work on both Linux and macOS with `examples/shopfront`. `cargo xtask scenarios` runs all seven against it with the real binary and Docker, in a temporary `STAKO_HOME`; CI runs it on Linux, and on macOS it is run by hand. A real multi-service project follows after v0.1.
 
 1. **Two agents and a person.** A person runs the default stack. Two agents, each with its own `STAKO_OWNER`, start their own stacks and run tests and requests against them. No stack sees another's data, ports, logs or binaries.
 2. **Comparing two checkouts.** One agent starts a stack from a base checkout and one from a changed checkout, then runs the same benchmark against both.
@@ -353,10 +353,24 @@ v0.1 is done when these scenarios work on both Linux and macOS, first with `exam
 6. **Rebuilds.** Change code in one checkout and `restart` a service there. That stack runs the new code, and other stacks keep the old binary. A broken build leaves the running service untouched.
 7. **Agents capturing output.** `out=$(stako up --json)` returns as soon as the stack is ready, and the JSON has everything needed to use it.
 
-For the real project, we'll also record:
+We record:
 - the time from `up` to ready, for the full stack and for a test profile
-- memory per stack, measured by hand
+- memory per stack
 - how many stacks fit comfortably on a typical developer machine on each platform
+
+### Measurements
+
+`examples/shopfront` (Postgres, Redis, a migration, an API and a worker, debug builds already built), from `cargo xtask scenarios`:
+
+| | Linux x86_64, 2 cores | macOS |
+|---|---|---|
+| Full stack, `up` to ready | 3.2 s | not yet measured |
+| `test` profile (Postgres, Redis, migration), `up` to ready | 2.5 s | not yet measured |
+| Four parallel `stako run --profile test -- cargo test` | 9.9 s | not yet measured |
+| `out=$(stako up --json)` returned | 3.5 s | not yet measured |
+| Memory per stack: processes, containers | 128 MiB: 89 MiB, 39 MiB | not yet measured |
+
+The Linux figures come from a sandbox whose `postgres:16` and `redis:7` images were small stand-ins built from Ubuntu's packages, so container memory there is lower than with the official images. In a full run, scenario 7 takes longer, because scenarios 2 and 6 build the example from other checkouts into the shared `target` and it is rebuilt. How many stacks fit on a machine waits for a real project.
 
 ## Risks and open questions
 
@@ -369,22 +383,25 @@ For the real project, we'll also record:
 | On macOS, `localhost` can resolve to `::1` first and stall clients of IPv4-only services. | Use `127.0.0.1` in examples and docs. |
 | Compose's flags and output differ between Docker Compose, Podman Compose and nerdctl. | v0.1 tests only Docker Compose. Others are best effort. |
 | Docker's default address pool allows about 31 networks, and each stack's Compose project takes one. | Document it. If the real project hits it, add a check to `validate` or a `doctor` command. |
+| Two checkouts sharing one Cargo `target` directory: Cargo gives a workspace crate the same build hash wherever it is, and decides freshness by modification times, so an edit made before the other checkout's build can be taken as already built. | It's Cargo's behaviour, not stako's, and separate `target` directories avoid it. Document it. The scenarios edit a checkout only after the other's stack is up. |
+| In a container whose first process doesn't reap orphans, services of a crashed stack stay zombies after `SIGTERM`, so cleanup waits out the stop timeout, sends `SIGKILL`, and reports them as killed rather than stopped. | They are still removed. Treat a zombie leader as gone in `stop_leftover_processes`, after v0.1. |
 
 ## After v0.1
 
 Candidates, ordered by how much they'll matter once v0.1 is in use. We'll reorder them based on what real use shows.
 
-1. A lint for hard-coded ports, to catch addresses that bypass the manifest.
-2. Stopping stacks automatically when their owner is gone or idle too long.
-3. Data snapshots, so new stacks skip slow migrations.
-4. `adopt`, to hand a stack to a new owner.
-5. A `wait` command, and ongoing health monitoring.
-6. Warm pools for instant throwaway stacks.
-7. Per-stack hostnames, for browser cookies.
-8. Memory reporting per stack.
-9. Imports and exports between manifests.
-10. A Kubernetes driver.
-11. JSON Schema for editors, printed by `stako schema`. Plan: convert the manifest's arri type definition, then add the shorthand alternatives that type definitions can't express. The conversion would port arri's TypeScript `schemaToJsonSchema` (behind `arri export json-schema`) with the same mapping: `$defs` and `$ref`, `additionalProperties: false` for strict objects, `oneOf` with `const` tags for the `union` form in all three taggings and for the deprecated `discriminator` form, nullable handling, metadata. It would leave out the `$id` the TypeScript version sets on each union, because under Draft 2020-12 that makes `$ref`s inside the union resolve against the wrong base. A test would compare its output with `arri export json-schema` and check that every `$ref` resolves. The port is generic and could move into the arri crate.
+1. Run the scenarios with a real multi-service project, and record its measurements, including how many stacks fit on a machine.
+2. A lint for hard-coded ports, to catch addresses that bypass the manifest.
+3. Stopping stacks automatically when their owner is gone or idle too long.
+4. Data snapshots, so new stacks skip slow migrations.
+5. `adopt`, to hand a stack to a new owner.
+6. A `wait` command, and ongoing health monitoring.
+7. Warm pools for instant throwaway stacks.
+8. Per-stack hostnames, for browser cookies.
+9. Memory reporting per stack.
+10. Imports and exports between manifests.
+11. A Kubernetes driver.
+12. JSON Schema for editors, printed by `stako schema`. Plan: convert the manifest's arri type definition, then add the shorthand alternatives that type definitions can't express. The conversion would port arri's TypeScript `schemaToJsonSchema` (behind `arri export json-schema`) with the same mapping: `$defs` and `$ref`, `additionalProperties: false` for strict objects, `oneOf` with `const` tags for the `union` form in all three taggings and for the deprecated `discriminator` form, nullable handling, metadata. It would leave out the `$id` the TypeScript version sets on each union, because under Draft 2020-12 that makes `$ref`s inside the union resolve against the wrong base. A test would compare its output with `arri export json-schema` and check that every `$ref` resolves. The port is generic and could move into the arri crate.
 
 ## Decision log
 
@@ -444,6 +461,11 @@ Candidates, ordered by how much they'll matter once v0.1 is in use. We'll reorde
 | 2026-12-16 | `artifact` must be relative; it may point outside the manifest's directory | `manifest.md` already said "relative to the manifest", and an absolute path would tie the manifest to one machine. Paths outside the directory stay allowed because a workspace's shared `target` directory (as in the example, `../../target/debug/...`) sits above the manifest. (W6 review) |
 | 2026-12-16 | Copied artifacts lose setuid, setgid and sticky bits | A copy in a stack directory should never gain privileges its owner didn't build into the stack; the remaining permission bits are kept. (W6 review) |
 | 2026-12-16 | A shared build started for some services only copies those services' artifacts | A service that isn't starting or restarting has no use for a new copy, and leaving it out keeps a restart of one service from touching another's copies. (W6 review) |
+| 2026-12-17 | v0.1 is validated with `examples/shopfront` alone; a real project comes after the first release | The example exercises every part of the core loop, and a release gets stako into real use sooner, which is what will show what to change. |
+| 2026-12-17 | The scenarios are a program, `cargo xtask scenarios`, run in CI on Linux, not a checklist run by hand | They need to pass again on every change, on both platforms, and the measurements come out of the same run. macOS runs them by hand until a runner with Docker is set up. |
+| 2026-12-17 | The shopfront API queues each new item in Redis, and the worker marks it in Postgres with its stack's name | The isolation scenarios then catch a stack reaching another's database, Redis or worker, which ports alone wouldn't show. |
+| 2026-12-17 | Releases come from `v*` tags: static Linux (musl) and macOS binaries for x86_64 and arm64, attached to a draft GitHub release; `cargo install --git … stako-cli` builds from source | A draft lets a person read it before publishing. The crate is `stako-cli` with a `stako` binary, as `sqlx-cli` does. Publishing to crates.io needs the four crates published in order and can't be undone, so it waits for a decision. |
+| 2026-12-17 | CI jobs time out after 30 minutes | Run 35 on `master` hung for 47 minutes until GitHub lost its runner; the same commit's checks take under 2 minutes. |
 
 ## Status
 
@@ -456,6 +478,6 @@ Candidates, ordered by how much they'll matter once v0.1 is in use. We'll reorde
 | W4 Compose driver | done | [#5](https://github.com/modiimedia/stako/pull/5) |
 | W5 CLI | done | [#6](https://github.com/modiimedia/stako/pull/6) |
 | W6 Builds and artifacts | done | [#7](https://github.com/modiimedia/stako/pull/7) |
-| W7 Validation | in progress | — |
+| W7 Validation | in review: every scenario passes on Linux; macOS still to run by hand | — |
 
 **Reviews:** the first draft of this document had a second-opinion review from Gemini on 2026-12-16. Every one of its 24 findings led to a change, some in a different form than suggested. The decision log marks the larger ones.
