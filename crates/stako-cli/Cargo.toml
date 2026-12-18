@@ -5,7 +5,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-publish = false
+readme = "../../README.md"
+keywords = ["dev-environment", "docker-compose", "ports", "agents", "process-manager"]
+categories = ["command-line-utilities", "development-tools"]
 
 [lib]
 name = "stako_cli"
@@ -20,9 +22,9 @@ arri = "0.86"
 clap.workspace = true
 humantime = "2"
 libc = "0.2"
-stako-manifest = { path = "../stako-manifest" }
-stako-state = { path = "../stako-state" }
-stako-supervisor = { path = "../stako-supervisor" }
+stako-manifest.workspace = true
+stako-state.workspace = true
+stako-supervisor.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

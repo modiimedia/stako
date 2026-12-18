@@ -1,10 +1,10 @@
 [package]
 name = "stako-state"
+description = "State, the stack registry and port leasing for stako. Internal to stako; no stable API."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-publish = false
 
 [dependencies]
 arri = "0.86"

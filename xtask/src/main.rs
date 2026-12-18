@@ -3,15 +3,19 @@ use std::process::ExitCode;
 use xtask::{Language, files, find_comments, position, strip::strip};
 
 const USAGE: &str = "usage: cargo xtask comments [--strip] [--diff]
+       cargo xtask scenarios [NUMBER...]
 
 Checks Rust, TOML, YAML and shell files for comments.
   --strip   remove comments instead of reporting them
-  --diff    only look at files changed against origin/master (or master)";
+  --diff    only look at files changed against origin/master (or master)
+
+Runs the v0.1 validation scenarios against examples/shopfront (needs Docker).";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("comments") => {}
+        Some("scenarios") => return xtask::scenarios::main(&args[1..]),
         Some("-h" | "--help") | None => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;

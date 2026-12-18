@@ -14,7 +14,7 @@ stako runs many isolated copies of a dev stack on one machine, each with its own
 | `crates/stako-state` | State paths, the registry and its locks, port allocation, stack directories |
 | `crates/stako-supervisor` | The driver trait, run and Compose drivers, health checks, ordering, logs, socket API |
 | `crates/stako-cli` | The `stako` binary: argument parsing, commands, output |
-| `xtask` | Repository tooling, run as `cargo xtask <task>` |
+| `xtask` | Repository tooling, run as `cargo xtask <task>`: the comment checker and the validation scenarios |
 | `examples/shopfront` | A small runnable stack used by the end-to-end tests |
 
 ## Before you push
@@ -26,6 +26,12 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo xtask comments
+```
+
+Changes to the supervisor, the CLI or `examples/shopfront` should also pass the validation scenarios. They need Docker. CI runs them on Linux; on macOS, run them by hand:
+
+```bash
+cargo xtask scenarios
 ```
 
 ## No comments in source files

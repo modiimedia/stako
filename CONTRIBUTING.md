@@ -22,6 +22,12 @@ cargo test --workspace
 cargo xtask comments
 ```
 
+Changes to the supervisor, the CLI or `examples/shopfront` should also pass the validation scenarios. They need Docker. CI runs them on Linux; on macOS, run them by hand:
+
+```bash
+cargo xtask scenarios
+```
+
 ## No comments in source files
 
 Rust, TOML, YAML and shell files contain no comments. Explain code through names, types, tests and the docs instead. The exceptions, and how the check works, are described in [AGENTS.md](AGENTS.md#no-comments-in-source-files). To remove comments from the files you changed, run:
