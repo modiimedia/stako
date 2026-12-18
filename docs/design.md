@@ -483,7 +483,7 @@ Candidates, ordered by how much they'll matter once v0.1 is in use. We'll reorde
 | W4 Compose driver | done | [#5](https://github.com/modiimedia/stako/pull/5) |
 | W5 CLI | done | [#6](https://github.com/modiimedia/stako/pull/6) |
 | W6 Builds and artifacts | done | [#7](https://github.com/modiimedia/stako/pull/7) |
-| W7 Validation | in review: every scenario passes on Linux and macOS | [#8](https://github.com/modiimedia/stako/pull/8) |
+| W7 Validation | merged: every scenario passes on Linux and macOS; tagging `v0.1.0` is what remains | [#8](https://github.com/modiimedia/stako/pull/8) |
 
 **Reviews:** the first draft of this document had a second-opinion review from Gemini on 2026-12-16. Every one of its 24 findings led to a change, some in a different form than suggested. The decision log marks the larger ones.
 
