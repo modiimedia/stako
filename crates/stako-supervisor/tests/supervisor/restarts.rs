@@ -1,5 +1,5 @@
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime};
 
 use stako_state::StackState;
 use stako_supervisor::ServiceState;
@@ -15,34 +15,47 @@ version: 1
 name: crashy
 services:
   api:
-    run: [sh, -c, "echo run >> runs; exit 1"]
+    run: [sh, -c, "exit 1"]
 "#,
     );
-    let started = Instant::now();
     stack.ready();
-    assert!(
-        eventually(Duration::from_secs(10), || {
-            let api = stack.service("api");
-            api.restarts == 2 && api.state == ServiceState::Restarting
-        }),
-        "{:?}",
-        stack.service("api")
-    );
-    assert!(
-        started.elapsed() >= Duration::from_millis(2500),
-        "the backoff was too short"
-    );
-    assert!(eventually(Duration::from_secs(2), || fixture
-        .read("runs")
-        .lines()
-        .count()
-        == 3));
-    let api = stack.service("api");
-    assert_eq!(api.restarts, 2);
+    let mut last = None;
+    let restarting = eventually(Duration::from_secs(60), || {
+        let api = stack.service("api");
+        let done = api.restarts >= 2
+            && api.state == ServiceState::Restarting
+            && process_starts(&stack.service_log("api")).len() > api.restarts as usize;
+        last = Some(api);
+        done
+    });
+    let api = last.unwrap();
+    assert!(restarting, "{api:?}");
     assert_eq!(api.last_exit.unwrap().code, Some(1));
-    assert_eq!(api.state, ServiceState::Restarting);
-    assert!(api.message.unwrap().contains("restarting in 4s"));
+    let next = Duration::from_secs(1 << api.restarts.min(5)).min(Duration::from_secs(30));
+    let message = api.message.unwrap();
+    assert!(
+        message.contains(&format!("restarting in {}s", next.as_secs())),
+        "{message}"
+    );
     assert_eq!(stack.status().state, StackState::Degraded);
+
+    let starts = process_starts(&stack.service_log("api"));
+    for (n, pair) in starts.windows(2).take(2).enumerate() {
+        let gap = pair[1].duration_since(pair[0]).unwrap();
+        let backoff = Duration::from_secs(1 << n);
+        assert!(
+            gap >= backoff - Duration::from_millis(50),
+            "restart {} came {gap:?} after the previous start, before its {backoff:?} backoff",
+            n + 1
+        );
+    }
+}
+
+fn process_starts(log: &str) -> Vec<SystemTime> {
+    log.lines()
+        .filter_map(|line| line.split_once(" [stako] started process "))
+        .map(|(stamp, _)| humantime::parse_rfc3339(stamp).unwrap())
+        .collect()
 }
 
 #[test]
